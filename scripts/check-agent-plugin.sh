@@ -63,6 +63,8 @@
 #   CLAUDE_CONFIG_DIR: "Override the configuration directory (default:
 #   `~/.claude`). All settings, session history, and plugins are stored under
 #   this path."
+#   CLAUDE_CODE_TMPDIR: "Override the temp directory used for internal temp
+#   files. [...] Default: `/tmp` on macOS, `os.tmpdir()` on Linux and Windows."
 #   DISABLE_UPDATES: "Set to `1` to block all updates including manual `claude
 #   update` and `claude install`."
 # https://code.claude.com/docs/en/managed-settings
@@ -74,6 +76,21 @@
 #   preferences domain." "Windows HKLM registry: [...] `Settings` under
 #   `HKLM\SOFTWARE\Policies\ClaudeCode`." WSL can be told to read the Windows ones.
 #   Settings from Anthropic's server need a sign-in, and there is none here.
+#
+# On WSL, where the Windows drive C: is: /mnt/c is only the default
+# (https://learn.microsoft.com/en-us/windows/wsl/wsl-config, `root` under
+# `[automount]`: "Sets the directory where fixed drives will be automatically
+# mounted"). So C: is looked for in /proc/mounts and asked of WSL's `wslpath`
+# ("wslpath to do WSL<->Windows path conversions",
+# https://learn.microsoft.com/en-us/windows/wsl/release-notes).
+#   Detected: `Program Files\ClaudeCode` on that drive, wherever it is mounted,
+#   and at /mnt/c in any case; the HKLM key, asked of the reg.exe on that drive.
+#   A reg.exe that is only at /mnt/c, on no drive C: found that way, is not run.
+#   Not detected: anything on Windows when C: is not mounted; the HKLM key when
+#   WSL may not start Windows programs; the user's own registry (HKCU), which
+#   counts on WSL only when one of the others turns it on; a Windows whose
+#   system drive is not C:. Written from the documentation and tested with
+#   stand-ins, not on a WSL machine.
 set -uo pipefail
 export LC_ALL=C
 unset BASH_ENV ENV CDPATH
@@ -103,28 +120,53 @@ PYTHON="$(type -P python3)" || stop "python3 is missing"
 LIMIT=""
 ! type -P timeout >/dev/null || LIMIT="$(type -P timeout) 120" # seconds for one command
 
+# Where the Windows drive C: is mounted, one directory on a line; nothing outside
+# WSL. In /proc/mounts it is `C:` of type drvfs (WSL 1) or `C:\` of type 9p (WSL
+# 2); a blank or a backslash in a field is written as \ and three octal digits.
+windows_drive() {
+  local source point type rest
+  while read -r source point type rest; do
+    case "$source $type" in
+      [Cc]:" drvfs" | [Cc]:" 9p" | [Cc]:'\134 drvfs' | [Cc]:'\134 9p') ;;
+      *) continue ;;
+    esac
+    printf '%b\n' "${point//\\/\\0}"
+  done 2>/dev/null <"${AGENT_PLUGIN_CHECK_ROOT:-}/proc/mounts"
+  if type -P wslpath >/dev/null; then # a program of WSL, not of Windows
+    point="$(wslpath -u "C:\\" </dev/null 2>/dev/null)" || return 0
+    case "$point" in /*) printf '%s\n' "${point%/}" ;; esac
+  fi
+}
+
 # Where an administrator's configuration of Claude Code is, if there is one. It
 # errs wide: anything in the system directory counts, and so does a directory
 # that cannot be read. AGENT_PLUGIN_CHECK_ROOT is for the test of this script: a
 # directory that stands for / here.
 managed_configuration() {
-  local root="${AGENT_PLUGIN_CHECK_ROOT:-}" p inside
-  for p in "$root/etc/claude-code" "$root/Library/Application Support/ClaudeCode" "$root/mnt/c/Program Files/ClaudeCode"; do
+  local root="${AGENT_PLUGIN_CHECK_ROOT:-}" p inside drives dirs
+  drives="$(windows_drive)"
+  dirs="$(printf '%s\n' /etc/claude-code "/Library/Application Support/ClaudeCode" "/mnt/c/Program Files/ClaudeCode"
+    while IFS= read -r p; do [ -z "$p" ] || printf '%s\n' "$p/Program Files/ClaudeCode"; done <<<"$drives")"
+  while IFS= read -r p; do
+    p="$root$p"
     { [ -e "$p" ] || [ -L "$p" ]; } || continue
     if ! inside="$(ls -A "$p/" 2>/dev/null)" || [ -n "$inside" ]; then
       echo "$p"
       return 0
     fi
-  done
+  done <<<"$dirs"
   # Where macOS keeps that domain: for the machine, and for one user.
   for p in "$root/Library/Managed Preferences"/{,*/}com.anthropic.claudecode.plist; do
     [ ! -e "$p" ] || { echo "$p"; return 0; }
   done
-  p="$root/mnt/c/Windows/System32/reg.exe" # WSL
-  if [ -x "$p" ] && "$p" query 'HKLM\SOFTWARE\Policies\ClaudeCode' </dev/null >/dev/null 2>&1; then
-    echo 'HKLM\SOFTWARE\Policies\ClaudeCode'
-    return 0
-  fi
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    p="$root$p/Windows/System32/reg.exe"
+    if [ -x "$p" ] && "$p" query 'HKLM\SOFTWARE\Policies\ClaudeCode' </dev/null >/dev/null 2>&1; then
+      echo 'HKLM\SOFTWARE\Policies\ClaudeCode'
+      return 0
+    fi
+  done <<<"$drives"
   return 1
 }
 
@@ -136,27 +178,29 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 143' INT TERM HUP
-# With a template, because mktemp on macOS does not look at TMPDIR without one.
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/check-agent-plugin.XXXXXX")" || stop "no temporary directory; nothing was run"
-{ [ -n "$TMP" ] && [ -d "$TMP" ]; } || stop "no temporary directory; nothing was run"
-TMP="$(cd "$TMP" && pwd -P)" || stop "no temporary directory; nothing was run"
-CONFIG="$TMP/config"
-mkdir "$CONFIG" "$TMP/config-sparse" "$TMP/home" "$TMP/tmp" "$TMP/work" "$TMP/bin" "$TMP/xdg" || stop "cannot write to $TMP; nothing was run"
+PARENT="$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P)" || stop "no temporary directory; nothing was run"
 
-# The user's own configuration directories, which nothing here may touch. Each
-# directory above CONFIG is compared as a file, not by name: on macOS a directory
-# has several names that `pwd -P` leaves as they are (other capitals, and
-# /System/Volumes/Data in front).
+# The user's own configuration directories, which nothing here may touch: the
+# temporary directory is not made in one of them. Each directory from PARENT up
+# is compared as a file, not by name: on macOS a directory has several names that
+# `pwd -P` leaves as they are (other capitals, and /System/Volumes/Data in front).
 for real in "${CLAUDE_CONFIG_DIR:-}" "${HOME:+$HOME/.claude}"; do
   { [ -n "$real" ] && [ -d "$real" ]; } || continue
   real="$(cd "$real" && pwd -P)" || stop "cannot tell where $real is; nothing was run"
-  above="$CONFIG"
+  above="$PARENT"
   while :; do
-    [ ! "${above:-/}" -ef "$real" ] || stop "the temporary directory $TMP is in your configuration directory $real; nothing was run"
+    [ ! "${above:-/}" -ef "$real" ] || stop "the temporary directory $PARENT is in your configuration directory $real; nothing was run"
     [ -n "$above" ] || break
     above="${above%/*}"
   done
 done
+
+# With a template, because mktemp on macOS does not look at TMPDIR without one.
+TMP="$(mktemp -d "$PARENT/check-agent-plugin.XXXXXX")" || stop "no temporary directory; nothing was run"
+{ [ -n "$TMP" ] && [ -d "$TMP" ]; } || stop "no temporary directory; nothing was run"
+TMP="$(cd "$TMP" && pwd -P)" || stop "no temporary directory; nothing was run"
+CONFIG="$TMP/config"
+mkdir "$CONFIG" "$TMP/config-sparse" "$TMP/home" "$TMP/tmp" "$TMP/work" "$TMP/bin" "$TMP/xdg" || stop "cannot write to $TMP; nothing was run"
 
 in_dir() { # directory, arguments of claude
   local dir="$1"
@@ -165,7 +209,7 @@ in_dir() { # directory, arguments of claude
   echo "+ claude $*" >&2
   # shellcheck disable=SC2086
   (cd "$dir" && exec env -i PATH="$TMP/bin:/usr/bin:/bin" HOME="$TMP/home" \
-    CLAUDE_CONFIG_DIR="$CONFIG" XDG_CONFIG_HOME="$TMP/xdg" TMPDIR="$TMP/tmp" \
+    CLAUDE_CONFIG_DIR="$CONFIG" XDG_CONFIG_HOME="$TMP/xdg" TMPDIR="$TMP/tmp" CLAUDE_CODE_TMPDIR="$TMP/tmp" \
     DISABLE_UPDATES=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
     CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1 HTTPS_PROXY=http://127.0.0.1:9 \
     $LIMIT "$CLAUDE" "$@") </dev/null
@@ -251,10 +295,12 @@ in_git() { env -i PATH=/usr/bin:/bin HOME="$TMP/home" GIT_CONFIG_NOSYSTEM=1 "$GI
   [ -d "$TMP/repo/docs/design" ] &&
   ln -s "$GIT" "$TMP/bin/git" && printf '#!/bin/sh\nexit 255\n' >"$TMP/bin/ssh" && chmod 755 "$TMP/bin/ssh" &&
   in_git -C "$TMP/repo" init -q && in_git -C "$TMP/repo" add -A -f &&
-  in_git -C "$TMP/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m "the working tree" &&
-  for from in "https://github.com/$GITHUB" "git@github.com:$GITHUB" "ssh://git@github.com/$GITHUB"; do
-    in_git config --file "$TMP/home/.gitconfig" --add "url.file://$TMP/repo.insteadOf" "$from.git" || exit 1
-  done; } || stop "no copy of the working tree as a repository"
+  in_git -C "$TMP/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m "the working tree"; } ||
+  stop "no copy of the working tree as a repository"
+for from in "https://github.com/$GITHUB" "git@github.com:$GITHUB" "ssh://git@github.com/$GITHUB"; do
+  in_git config --file "$TMP/home/.gitconfig" --add "url.file://$TMP/repo.insteadOf" "$from.git" ||
+    stop "no copy of the working tree as a repository"
+done
 read -ra words <<<"$sparse"
 installed_config="$CONFIG"
 CONFIG="$TMP/config-sparse"
