@@ -45,7 +45,8 @@
 //! # What costs what
 //!
 //! - **A commit** whose index is refused or cannot be read costs no other commit
-//!   anything.
+//!   anything. What was refused is told in each pass, and is read again only when
+//!   the manifest is another.
 //! - **The disk floor** stops the staging, not the pass: no file is staged that
 //!   would leave less free than the floor. What was not prepared is told
 //!   (`disk_floor`). The commit whose file did not fit is the last one to be
@@ -509,6 +510,9 @@ pub struct StorePreparer<'p> {
     /// Those that are not tried for some passes, and those that were until they
     /// are prepared. Only of the last pass's.
     aside: HashMap<Key, Aside>,
+    /// The commits of whose manifest nothing can be made, each with the
+    /// manifest's hash and what the operator is told. Only of the last pass's.
+    refused: HashMap<Key, ([u8; 32], OperatorOnly)>,
     /// What a look at a commit fails with (tests).
     #[cfg(feature = "test-seams")]
     failing: Option<Failing>,
@@ -578,6 +582,7 @@ impl<'p> StorePreparer<'p> {
             number: 0,
             absent: HashMap::new(),
             aside: HashMap::new(),
+            refused: HashMap::new(),
             #[cfg(feature = "test-seams")]
             failing: None,
         }
@@ -700,6 +705,7 @@ impl<'p> StorePreparer<'p> {
         self.again.retain(|key| served.contains(key));
         self.absent.retain(|key, _| served.contains(key));
         self.aside.retain(|key, _| served.contains(key));
+        self.refused.retain(|key, _| served.contains(key));
     }
 
     /// Take what the serving table has for the commits. An error is why that is
@@ -801,6 +807,14 @@ impl<'p> StorePreparer<'p> {
         let is_current = |e: Option<&Expected>| e.is_some_and(|e| e.is_made_from(&now));
         let has_file = is_current(run.recorded.get(key)) || is_current(self.held.get(key));
         if has_file && !self.again.contains(key) {
+            return Ok(false);
+        }
+        // Another try could do no better.
+        if let Some((manifest, why)) = self.refused.get(key)
+            && manifest == now.manifest()
+        {
+            run.events.push(why.clone());
+            self.again.retain(|k| k != key);
             return Ok(false);
         }
         if let Some(aside) = self.aside.get(key).filter(|a| a.manifest.is_some()) {
@@ -926,7 +940,9 @@ impl<'p> StorePreparer<'p> {
         let prepared = match made {
             Ok((Outcome::Prepared(prepared), _)) => prepared,
             Ok((Outcome::Refused(why), _)) => {
-                run.not_prepared(of, refused(&why));
+                let why = told(LogKind::NotPrepared, of.line(refused(&why)));
+                run.events.push(why.clone());
+                self.refused.insert(key.clone(), (*now.manifest(), why));
                 return Ok(true);
             }
             Ok((Outcome::Waiting(why), _)) => {
@@ -951,6 +967,7 @@ impl<'p> StorePreparer<'p> {
         let free = &self.free;
         let mut has_room =
             |size: u64| free(dir).is_some_and(|free| free >= floor.saturating_add(size));
+        let manifest = *now.manifest();
         match stager.stage(&prepared, now, &mut has_room) {
             Ok(staged) => {
                 run.events.push(staged.written());
@@ -964,7 +981,8 @@ impl<'p> StorePreparer<'p> {
                 Ok(false)
             }
             Err(StageError::TooLarge(event)) => {
-                run.events.push(event);
+                run.events.push(event.clone());
+                self.refused.insert(key.clone(), (manifest, event));
                 Ok(true)
             }
             Err(StageError::Write(event)) => {

@@ -785,6 +785,29 @@ fn a_refused_index_costs_its_own_commit_only() {
     one(&events, LogKind::NotPrepared, "TooLarge");
 }
 
+/// It is told each time, and is read again when the manifest is another.
+#[test]
+fn a_refused_index_is_not_read_again() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let of = fx.eligible(&[(0, 0)]);
+    let mut preparer = fx.preparer(&publisher);
+    let mut reads = || {
+        let before = indexes_read_for_test();
+        let (events, _) = told(preparer.pass(&of, &mut fx.files()));
+        one(&events, LogKind::NotPrepared, "NotAnIndex");
+        indexes_read_for_test() - before
+    };
+    let file = |bytes| file_indexes(&fx.store, A, fx.commit((0, 0)), &[("x.scip", "", bytes)]);
+    file(b"none");
+    assert_eq!([reads(), reads(), reads()], [1, 0, 0]);
+    file(b"none either");
+    assert_eq!([reads(), reads()], [1, 0]);
+    fx.file((0, 0), "tool");
+    drop(quiet(preparer.pass(&of, &mut fx.files())));
+    assert_eq!(staged(&fx), 1);
+}
+
 /// Its repositories' directories are gone, as in a bucket that was emptied.
 #[test]
 fn an_empty_store_root_retracts_nothing() {
