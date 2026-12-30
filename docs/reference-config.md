@@ -384,7 +384,7 @@ A store is a directory with an empty file `.lanternfish-store` in it, and a dire
 - a commit whose tree has a path twice (only with `fsck_objects = false` or an `fsck_skip`);
 - a daemon that cannot find out what is served (`scip_pass_skipped`): then nothing at all is withdrawn.
 
-The log names the commit and the reason (`scip_refused`), or why the look led to nothing.
+The log names the commit and the reason (`scip_refused`), or why the look led to nothing. With an `[ops] token`, `/metrics` has counts (`lf_scip_*`, operator guide §9.2).
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|

@@ -1962,3 +1962,36 @@ fn a_commit_whose_name_is_taken_in_another_letter_case_has_no_row() {
     let taken = "lf_scip_refused_total{reason=\"name_taken\"} 1";
     assert!(has_line(&text, taken), "{text}");
 }
+
+/// Every series, and every value of its label, has its line in the guide.
+#[test]
+fn the_guide_explains_every_label_value() {
+    let _log = log_sink::shared();
+    let guide = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/operator-guide.md");
+    let guide = std::fs::read_to_string(guide).unwrap();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, _) = remote(root, "a", &[]);
+    file_index(&root.join("store"), A, &"0".repeat(40), "tool");
+    let mut fx = Fx::new(root, &[("a", &a)], &scip(root));
+    fx.sync();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    fx.update(&hand);
+    fx.worker(&hand).prepare(Instant::now());
+    let names = labels(&metrics(&hand));
+    assert_eq!(names.len(), 2 + 5 + 13 + 3 + 4, "{names:?}");
+    for name in names {
+        let Some((family, label)) = name.split_once('{') else {
+            assert!(guide.contains(&format!("\n| `{name}` | ")), "{name}");
+            continue;
+        };
+        let (label, value) = label.split_once('=').unwrap();
+        assert!(
+            guide.contains(&format!("\n| `{family}{{{label}}}` | ")),
+            "{name}"
+        );
+        let value = value.trim_matches(['"', '}']);
+        assert!(guide.contains(&format!("\n| `{value}` | ")), "{name}");
+    }
+}

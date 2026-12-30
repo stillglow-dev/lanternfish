@@ -1173,6 +1173,8 @@ fn a_late_commit_is_set_aside_for_twice_as_many_passes_each_time() {
     }
     fx.file((0, 0), "another");
     assert_eq!(pass(), (1, 1));
+    // By the order of `CommitState::ALL`: the fourth is `SetAside`.
+    assert_eq!(preparer.states(), [0, 0, 0, 1, 0]);
 }
 
 /// Of a commit whose manifest is not read in time, what is served stays, and
