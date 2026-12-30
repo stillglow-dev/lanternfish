@@ -158,8 +158,10 @@
 //! # Who is told
 //!
 //! What a pass gives is the request, which has no text, and values for the
-//! operator's log ([`OperatorOnly`]). Nothing here may reach an answer: not a
-//! name, a count or a duration, and not whether a pass is running.
+//! operator's log ([`OperatorOnly`]) and counters ([`Reason`],
+//! [`CommitState`]), which are of every commit, hidden ones too. Nothing here may
+//! reach an answer: not a name, a count or a duration, and not whether a pass is
+//! running.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::CString;
@@ -284,6 +286,152 @@ pub trait Served {
     /// The commit that was listed last is done with: no blob of it is asked for
     /// any more. What was held for it can go.
     fn done(&mut self) {}
+}
+
+// ------------------------------------------------------------------ counts
+
+/// Why a commit was not prepared, or not with all of its indexes: what a counter
+/// may say of it. **The names are these and no others**, whatever a store or a
+/// repository has: the text that comes with a reason is for the log alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Reason {
+    /// [`Refusal::NotAnIndex`].
+    NotAnIndex,
+    /// [`Refusal::TextEncoding`].
+    TextEncoding,
+    /// [`Refusal::Stale`].
+    Stale,
+    /// An index, all of a commit's or what is made of them is over a limit.
+    TooLarge,
+    /// The files are not (yet) those that the manifest lists, or there is none.
+    NotReady,
+    /// The manifest breaks a rule.
+    BadManifest,
+    /// The store could not be read for this commit.
+    Unreadable,
+    /// A read took too long, or those before it are not back yet.
+    TimedOut,
+    /// There was no room for it above the floor.
+    DiskFloor,
+    /// It could not be written into the staging directory.
+    NotStaged,
+    /// The staging directory has its name in another letter case.
+    NameTaken,
+    /// The caller names it as [`Kept`].
+    Unlisted,
+    /// Anything else.
+    Other,
+}
+
+impl Reason {
+    /// Every one, in the order of the counters.
+    pub const ALL: [Reason; 13] = [
+        Reason::NotAnIndex,
+        Reason::TextEncoding,
+        Reason::Stale,
+        Reason::TooLarge,
+        Reason::NotReady,
+        Reason::BadManifest,
+        Reason::Unreadable,
+        Reason::TimedOut,
+        Reason::DiskFloor,
+        Reason::NotStaged,
+        Reason::NameTaken,
+        Reason::Unlisted,
+        Reason::Other,
+    ];
+
+    /// A fixed snake_case name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reason::NotAnIndex => "not_an_index",
+            Reason::TextEncoding => "text_encoding",
+            Reason::Stale => "stale",
+            Reason::TooLarge => "too_large",
+            Reason::NotReady => "not_ready",
+            Reason::BadManifest => "bad_manifest",
+            Reason::Unreadable => "unreadable",
+            Reason::TimedOut => "timed_out",
+            Reason::DiskFloor => "disk_floor",
+            Reason::NotStaged => "not_staged",
+            Reason::NameTaken => "name_taken",
+            Reason::Unlisted => "unlisted",
+            Reason::Other => "other",
+        }
+    }
+}
+
+impl From<Refusal> for Reason {
+    fn from(why: Refusal) -> Reason {
+        match why {
+            Refusal::NotAnIndex => Reason::NotAnIndex,
+            Refusal::TextEncoding => Reason::TextEncoding,
+            Refusal::Stale => Reason::Stale,
+            Refusal::TooLarge => Reason::TooLarge,
+        }
+    }
+}
+
+/// How an eligible commit stands. Each is in one state at most: the first of
+/// these that is true of it. One of which the store has nothing is in none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CommitState {
+    /// The caller names it as [`Kept`]: it is not looked at.
+    KeptUnlisted,
+    /// A read of it took too long: it is not tried for some passes.
+    SetAside,
+    /// Nothing can be made of what the store has for it.
+    Refused,
+    /// It has a row.
+    Served,
+    /// The store has something for it that has no row yet: it is to be
+    /// published, is not ready, cannot be read or has no room.
+    Waiting,
+}
+
+impl CommitState {
+    /// Every one, in the order of the counters.
+    pub const ALL: [CommitState; 5] = [
+        CommitState::Served,
+        CommitState::Waiting,
+        CommitState::Refused,
+        CommitState::SetAside,
+        CommitState::KeptUnlisted,
+    ];
+
+    /// A fixed snake_case name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CommitState::Served => "served",
+            CommitState::Waiting => "waiting",
+            CommitState::Refused => "refused",
+            CommitState::SetAside => "set_aside",
+            CommitState::KeptUnlisted => "kept_unlisted",
+        }
+    }
+}
+
+/// The reasons of a [`Refused`], each once.
+fn reasons_of(why: &Refused) -> Vec<Reason> {
+    let (is_too_large, indexes) = match why {
+        Refused::Indexes(indexes) => (false, indexes),
+        Refused::TooLarge(indexes) => (true, indexes),
+    };
+    let mut reasons = reasons_in(indexes);
+    if is_too_large && !reasons.contains(&Reason::TooLarge) {
+        reasons.push(Reason::TooLarge);
+    }
+    reasons
+}
+
+fn reasons_in(indexes: &[(String, Refusal)]) -> Vec<Reason> {
+    let mut reasons = Vec::new();
+    for reason in indexes.iter().map(|(_, why)| Reason::from(*why)) {
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    reasons
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -465,11 +613,11 @@ fn check_root(store: &DirStore) -> Result<(), Down> {
 enum Seen {
     /// The store is there and has nothing of the commit: no directory, or one
     /// without a manifest, which is what the operator is told then.
-    Absent(Option<String>),
+    Absent(Option<(Reason, String)>),
     /// A manifest that lists no index.
     Empty,
     /// It was not to be found out, and why. It says nothing of what is served.
-    NotKnown(String),
+    NotKnown(Reason, String),
     Filed(Arc<scip_store::Commit>, Produced),
 }
 
@@ -580,6 +728,11 @@ pub struct Pass<'p> {
     pub id: RequestId,
     /// For the operator's log.
     pub events: Vec<OperatorOnly>,
+    /// Whether the store was there to the end; none when it was not looked at.
+    pub store_up: Option<bool>,
+    /// Why commits were not prepared: each reason of a commit once, and again
+    /// only after a pass that did not come to it.
+    pub refused: Vec<Reason>,
 }
 
 impl fmt::Debug for Pass<'_> {
@@ -628,7 +781,12 @@ pub struct StorePreparer<'p> {
     aside: HashMap<Key, Aside>,
     /// The commits of whose manifest nothing can be made, each with the
     /// manifest's hash and what the operator is told. Only of the last pass's.
-    refused: HashMap<Key, ([u8; 32], OperatorOnly)>,
+    refused: HashMap<Key, ([u8; 32], Vec<Reason>, OperatorOnly)>,
+    /// How the commits stand, by the last pass that gave a request and what
+    /// became of that.
+    states: HashMap<Key, CommitState>,
+    /// The reasons that the last pass came to.
+    counted: HashSet<(Key, Reason)>,
     /// What a look at a commit fails with (tests).
     #[cfg(feature = "test-seams")]
     failing: Option<Failing>,
@@ -675,13 +833,27 @@ struct Run<'p> {
     /// has prepared the least.
     unfit: Option<u64>,
     events: Vec<OperatorOnly>,
+    /// Why commits were not prepared.
+    reasons: HashSet<(Key, Reason)>,
 }
 
 impl Run<'_> {
-    fn not_prepared(&mut self, of: &Eligible, why: impl fmt::Display) {
+    fn not_prepared(&mut self, of: &Eligible, reason: Reason, why: impl fmt::Display) {
+        self.reasons.insert((of.key(), reason));
         let line = of.line(why);
         self.events
             .push(told_lines(LogKind::NotPrepared, vec![line]));
+    }
+
+    /// It was not prepared, as nothing more is staged.
+    fn leave(&mut self, of: &Eligible, reason: Reason, why: &str) {
+        self.reasons.insert((of.key(), reason));
+        self.left.push(of.line(why));
+    }
+
+    fn count(&mut self, key: &Key, reasons: &[Reason]) {
+        let each = reasons.iter().map(|reason| (key.clone(), *reason));
+        self.reasons.extend(each);
     }
 }
 
@@ -707,6 +879,8 @@ impl<'p> StorePreparer<'p> {
             absent: HashMap::new(),
             aside: HashMap::new(),
             refused: HashMap::new(),
+            states: HashMap::new(),
+            counted: HashSet::new(),
             #[cfg(feature = "test-seams")]
             failing: None,
         }
@@ -776,6 +950,15 @@ impl<'p> StorePreparer<'p> {
         if published.is_refused {
             return;
         }
+        // What it has published, whatever is to be repaired.
+        for key in &sent.asked {
+            let now = published.has_row(&binding(&key.repo, &key.commit, &key.listing));
+            match self.states.get_mut(key) {
+                Some(state @ CommitState::Waiting) if now => *state = CommitState::Served,
+                Some(state @ CommitState::Served) if !now => *state = CommitState::Waiting,
+                _ => {}
+            }
+        }
         self.swept |= sent.sweeps;
         if published.is_cleared {
             // One that was given up since may have been staged since.
@@ -791,6 +974,13 @@ impl<'p> StorePreparer<'p> {
                 self.again.push(key.clone());
             }
         }
+    }
+
+    /// How many commits are in each state, by the last pass that gave a request
+    /// and by what [became](Self::after_publish) of that, in the order of
+    /// [`CommitState::ALL`].
+    pub fn states(&self) -> [u64; CommitState::ALL.len()] {
+        CommitState::ALL.map(|state| self.states.values().filter(|s| **s == state).count() as u64)
     }
 
     /// Prepare and stage what the store has for the `eligible` commits, and
@@ -816,10 +1006,10 @@ impl<'p> StorePreparer<'p> {
         let id = RequestId(self.number);
         let mut run = Run::default();
         for Kept { of, why } in kept {
-            run.not_prepared(of, why);
+            run.not_prepared(of, Reason::Unlisted, why);
         }
         if let Err(why) = self.record(&commits, kept, &mut run) {
-            return self.without_request(id, &why, run);
+            return self.without_request(id, &why, None, run);
         }
 
         let done = self.prepare(&commits, served, &mut run);
@@ -840,20 +1030,23 @@ impl<'p> StorePreparer<'p> {
         // A row that a publish has added meanwhile is served too.
         let is_replaced = read_record(self.publisher.dir()).map_or(true, |rec| rec != run.serving);
         if is_replaced && let Err(why) = self.record(&commits, kept, &mut run) {
-            return self.without_request(id, &why, run);
+            return self.without_request(id, &why, Some(done.is_ok()), run);
         }
         // Short of room only, it has looked at every commit all the same, and
         // leftovers may be what fills the disk.
         let is_whole = done.is_ok() && matches!(run.stop, None | Some(Stop::DiskFloor));
         let sweeps = is_whole && !self.swept;
+        self.states = self.stand(&commits, kept, &run);
         let (mut request, asked) = self.ask(&commits, id, &mut run);
         if sweeps {
             request = request.sweep_leftovers();
         }
         // A store that has nothing yet, and nothing is served: in order.
-        if let Err(down) = done
-            && (!down.is_empty || !asked.is_empty())
-        {
+        let down = done
+            .err()
+            .filter(|down| !down.is_empty || !asked.is_empty());
+        let store_up = Some(down.is_none());
+        if let Some(down) = down {
             let why = format!("store_unavailable: {}", down.why);
             run.events.push(told(LogKind::StoreUnavailable, why));
         }
@@ -864,13 +1057,76 @@ impl<'p> StorePreparer<'p> {
         Pass {
             request: Some(request),
             id,
+            refused: self.newly_refused(&mut run, store_up),
             events: run.events,
+            store_up,
         }
+    }
+
+    /// The reasons that the pass before did not come to. After one that did not
+    /// see every commit those of before are remembered too.
+    fn newly_refused(&mut self, run: &mut Run<'p>, store_up: Option<bool>) -> Vec<Reason> {
+        let now = std::mem::take(&mut run.reasons);
+        let new = now.difference(&self.counted).map(|(_, reason)| *reason);
+        let new = new.collect();
+        if store_up != Some(true) {
+            self.counted.extend(now);
+        } else {
+            self.counted = now;
+        }
+        new
+    }
+
+    /// How each commit stands, before what the pass asks for is published.
+    fn stand(
+        &self,
+        commits: &[(Key, &Eligible)],
+        kept: &[Kept],
+        run: &Run<'p>,
+    ) -> HashMap<Key, CommitState> {
+        let kept = kept.iter().map(|k| (k.of.key(), CommitState::KeptUnlisted));
+        let each = commits.iter().filter_map(|(key, _)| {
+            let known = run.known.get(key);
+            let now = known.and_then(|k| k.now.as_ref());
+            let is_of_now = |manifest: &[u8; 32]| now.is_none_or(|now| now.manifest() == manifest);
+            let is_withdrawn = known.is_some_and(|k| k.now.is_none())
+                || self
+                    .absent
+                    .get(key)
+                    .is_some_and(|a| a.passes >= ABSENT_PASSES);
+            let recorded = run.recorded.get(key);
+            let has_row = recorded.is_some_and(|e| now.is_none_or(|now| e.is_made_from(now)));
+            let state = if is_withdrawn {
+                return None;
+            } else if self.aside.get(key).is_some_and(|a| self.is_aside(a)) {
+                CommitState::SetAside
+            } else if self.refused.get(key).is_some_and(|(of, ..)| is_of_now(of)) {
+                CommitState::Refused
+            } else if has_row {
+                CommitState::Served
+            } else if now.is_some()
+                || run.not_known.contains(key)
+                || run.staged.contains_key(key)
+                || self.held.contains_key(key)
+            {
+                CommitState::Waiting
+            } else {
+                return None;
+            };
+            Some((key.clone(), state))
+        });
+        each.chain(kept).collect()
     }
 
     /// The pass whose request cannot be made: it is not known what is served.
     /// What was staged is for a later one.
-    fn without_request(&mut self, id: RequestId, why: &str, mut run: Run<'p>) -> Pass<'p> {
+    fn without_request(
+        &mut self,
+        id: RequestId,
+        why: &str,
+        store_up: Option<bool>,
+        mut run: Run<'p>,
+    ) -> Pass<'p> {
         for (key, staged) in run.staged.drain() {
             if let Some(old) = self.held.insert(key, staged.expected()) {
                 self.unwanted.push((id, old));
@@ -881,7 +1137,9 @@ impl<'p> StorePreparer<'p> {
         Pass {
             request: None,
             id,
+            refused: self.newly_refused(&mut run, store_up),
             events: run.events,
+            store_up,
         }
     }
 
@@ -1016,9 +1274,10 @@ impl<'p> StorePreparer<'p> {
             return Ok(false);
         }
         // Another try could do no better.
-        if let Some((manifest, why)) = self.refused.get(key)
+        if let Some((manifest, reasons, why)) = self.refused.get(key)
             && manifest == now.manifest()
         {
+            run.count(key, reasons);
             run.events.push(why.clone());
             self.again.retain(|k| k != key);
             return Ok(false);
@@ -1027,7 +1286,7 @@ impl<'p> StorePreparer<'p> {
             if aside.manifest.as_ref() != Some(now.manifest()) {
                 self.aside.remove(key);
             } else if self.is_aside(aside) {
-                run.not_prepared(of, self.said_aside(key));
+                run.not_prepared(of, Reason::TimedOut, self.said_aside(key));
                 return Ok(false);
             }
         }
@@ -1094,8 +1353,8 @@ impl<'p> StorePreparer<'p> {
             run.stop = Some(Stop::DiskFloor);
         }
         match run.stop {
-            Some(Stop::DiskFloor) => run.left.push(of.line("disk_floor")),
-            Some(Stop::NoStaging) => run.left.push(of.line("nothing can be staged")),
+            Some(Stop::DiskFloor) => run.leave(of, Reason::DiskFloor, "disk_floor"),
+            Some(Stop::NoStaging) => run.leave(of, Reason::NotStaged, "nothing can be staged"),
             Some(Stop::Off) | None => {}
         }
         let free = &self.free;
@@ -1112,7 +1371,7 @@ impl<'p> StorePreparer<'p> {
                 None => run.unfit.is_some_and(|unfit| bytes >= unfit),
             };
             if is_left {
-                run.left.push(of.line("disk_floor"));
+                run.leave(of, Reason::DiskFloor, "disk_floor");
                 return Ok(false);
             }
         }
@@ -1123,11 +1382,11 @@ impl<'p> StorePreparer<'p> {
         let listing = match served.listing(of) {
             Ok(listing) if *listing.identity() == of.listing => listing,
             Ok(_) => {
-                run.not_prepared(of, "another listing than was said");
+                run.not_prepared(of, Reason::Other, "another listing than was said");
                 return Ok(false);
             }
             Err(e) => {
-                run.not_prepared(of, format!("its listing: {e:#}"));
+                run.not_prepared(of, Reason::Other, format!("its listing: {e:#}"));
                 return Ok(false);
             }
         };
@@ -1154,11 +1413,11 @@ impl<'p> StorePreparer<'p> {
         match late {
             Some(NoRead::Late(thread)) => {
                 self.set_aside(key, Some(*now.manifest()), thread);
-                run.not_prepared(of, self.said_aside(key));
+                run.not_prepared(of, Reason::TimedOut, self.said_aside(key));
                 return Ok(false);
             }
             Some(busy) => {
-                run.not_prepared(of, Down::from(busy).why);
+                run.not_prepared(of, Reason::TimedOut, Down::from(busy).why);
                 return Ok(false);
             }
             None => {}
@@ -1168,28 +1427,33 @@ impl<'p> StorePreparer<'p> {
             Ok((Outcome::Refused(why), _)) => {
                 let (Refused::Indexes(indexes) | Refused::TooLarge(indexes)) = &why;
                 let line = of.line_of(refused(&why), indexes);
-                let why = told_lines(LogKind::NotPrepared, vec![line]);
-                run.events.push(why.clone());
-                self.refused.insert(key.clone(), (*now.manifest(), why));
+                let told = told_lines(LogKind::NotPrepared, vec![line]);
+                let reasons = reasons_of(&why);
+                run.events.push(told.clone());
+                run.count(key, &reasons);
+                self.refused
+                    .insert(key.clone(), (*now.manifest(), reasons, told));
                 return Ok(true);
             }
             Ok((Outcome::Waiting(why), _)) => {
-                run.not_prepared(of, format!("waiting: {why:?}"));
+                run.not_prepared(of, waits(&why), format!("waiting: {why:?}"));
                 return Ok(false);
             }
             Ok((Outcome::None, _)) => return Ok(true),
             Err(PrepareError::Store(why)) => {
                 self.check_root()?;
-                run.not_prepared(of, format!("an index: {why:?}"));
+                run.not_prepared(of, Reason::Unreadable, format!("an index: {why:?}"));
                 return Ok(false);
             }
             Err(PrepareError::Blob(e)) => {
-                run.not_prepared(of, format!("a listed blob: {e:#}"));
+                run.not_prepared(of, Reason::Other, format!("a listed blob: {e:#}"));
                 return Ok(false);
             }
         };
         if !prepared.refused().is_empty() {
             let refused = prepared.refused();
+            let reasons = reasons_in(refused).into_iter();
+            run.reasons.extend(reasons.map(|r| (key.clone(), r)));
             let line = of.line_of(format!("without {}", named(refused)), refused);
             run.events
                 .push(told_lines(LogKind::NotPrepared, vec![line]));
@@ -1207,17 +1471,20 @@ impl<'p> StorePreparer<'p> {
                 Ok(true)
             }
             Err(StageError::NoRoom) => {
-                run.left.push(of.line("disk_floor"));
+                run.leave(of, Reason::DiskFloor, "disk_floor");
                 run.unfit = Some(bytes);
                 self.too_big.insert(key.clone(), (manifest, size));
                 Ok(false)
             }
             Err(StageError::TooLarge(event)) => {
                 run.events.push(event.clone());
-                self.refused.insert(key.clone(), (manifest, event));
+                run.count(key, &[Reason::TooLarge]);
+                self.refused
+                    .insert(key.clone(), (manifest, vec![Reason::TooLarge], event));
                 Ok(true)
             }
             Err(StageError::Write(event)) => {
+                run.count(key, &[Reason::NotStaged]);
                 run.events.push(event);
                 Ok(false)
             }
@@ -1253,11 +1520,11 @@ impl<'p> StorePreparer<'p> {
                 self.set_aside(key, None, thread);
                 // Of the commit, if the store itself can be read.
                 self.check_root()?;
-                return Ok(Seen::NotKnown(self.said_aside(key)));
+                return Ok(Seen::NotKnown(Reason::TimedOut, self.said_aside(key)));
             }
             Err(busy) => return Err(busy.into()),
         };
-        let why = match found {
+        let (reason, why) = match found {
             Ok(Found::Ready(filed)) if filed.indexes().next().is_some() => {
                 let now = produced(&filed);
                 return Ok(Seen::Filed(Arc::new(filed), now));
@@ -1265,7 +1532,7 @@ impl<'p> StorePreparer<'p> {
             Ok(Found::Ready(_)) => return Ok(Seen::Empty),
             Ok(Found::None) => return Ok(Seen::Absent(None)),
             Ok(Found::Waiting(why)) => {
-                let said = format!("waiting: {why:?}");
+                let said = (waits(&why), format!("waiting: {why:?}"));
                 // Each is named: whether it withdraws a row is to be decided.
                 match why {
                     Wait::NoManifest => return Ok(Seen::Absent(Some(said))),
@@ -1279,11 +1546,11 @@ impl<'p> StorePreparer<'p> {
             Err(StoreError::Io(why)) => {
                 // Of the commit, if the store itself can be read.
                 self.check_root()?;
-                format!("cannot be read: {why}")
+                (Reason::Unreadable, format!("cannot be read: {why}"))
             }
-            Err(why) => format!("no store can have it: {why:?}"),
+            Err(why) => (Reason::Other, format!("no store can have it: {why:?}")),
         };
-        Ok(Seen::NotKnown(why))
+        Ok(Seen::NotKnown(reason, why))
     }
 
     /// Look at the commit and keep what that says. What it gives is there when
@@ -1302,7 +1569,7 @@ impl<'p> StorePreparer<'p> {
                 known.is_now = false;
             }
             if run.not_known.insert(key.clone()) {
-                run.not_prepared(of, self.said_aside(key));
+                run.not_prepared(of, Reason::TimedOut, self.said_aside(key));
             }
             return Ok(None);
         }
@@ -1313,17 +1580,17 @@ impl<'p> StorePreparer<'p> {
         let (now, filed) = match seen {
             Seen::Filed(filed, now) => (Some(now.clone()), Some((filed, now))),
             Seen::Empty => (None, None),
-            Seen::Absent(_) | Seen::NotKnown(_) => {
+            Seen::Absent(_) | Seen::NotKnown(..) => {
                 if let Some(known) = run.known.get_mut(key) {
                     known.is_now = false;
                 }
                 if matches!(seen, Seen::Absent(_)) {
                     self.count_absent(key, run);
                 }
-                if let Seen::Absent(Some(why)) | Seen::NotKnown(why) = seen
+                if let Seen::Absent(Some((reason, why))) | Seen::NotKnown(reason, why) = seen
                     && run.not_known.insert(key.clone())
                 {
-                    run.not_prepared(of, why);
+                    run.not_prepared(of, reason, why);
                 }
                 return Ok(None);
             }
@@ -1472,6 +1739,15 @@ fn named(indexes: &[(String, Refusal)]) -> String {
         .iter()
         .map(|(name, why)| format!("{name:?}: {why:?}"));
     each.collect::<Vec<_>>().join(", ")
+}
+
+fn waits(why: &Wait) -> Reason {
+    match why {
+        Wait::BadManifest(_) => Reason::BadManifest,
+        Wait::NoManifest | Wait::NotWhole | Wait::Unlisted | Wait::TooManyEntries => {
+            Reason::NotReady
+        }
+    }
 }
 
 fn refused(why: &Refused) -> String {

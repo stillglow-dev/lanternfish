@@ -1563,3 +1563,203 @@ fn scip_metrics_name_no_repository() {
         assert!(!text.contains(name), "{name}: {text}");
     }
 }
+
+fn commits(text: &str, state: &str, n: u64) {
+    let line = format!("lf_scip_commits{{state=\"{state}\"}} {n}");
+    assert!(has_line(text, &line), "{line}: {text}");
+}
+
+/// Without a store there is no series, and without a token there is none either:
+/// whoever is on the machine reads that listener.
+#[test]
+fn scip_series_need_a_store_and_a_token() {
+    let _log = log_sink::shared();
+    let on = || Some(ScipStatus::default());
+    for (scip, token, is_shown) in [
+        (None, Some(OPS_TOKEN), false),
+        (None, None, false),
+        (on(), None, false),
+        (on(), Some(OPS_TOKEN), true),
+    ] {
+        let (status, text) = operator(scip.clone(), "/metrics", token);
+        assert_eq!(status, 200);
+        assert_eq!(text.contains("scip"), is_shown, "{text}");
+        let (status, text) = operator(scip.clone(), "/readyz", token);
+        let ready: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((status, &ready["ready"]), (200, &true.into()));
+        let state = if scip.is_some() { "on" } else { "off" };
+        assert_eq!(ready["index"]["scip"], state);
+    }
+}
+
+/// No link can be made, so the update for the request writes no table. The
+/// document says what is configured, and the counters say the rest.
+#[test]
+fn readyz_is_ready_with_scip_not_written() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, main) = remote(root, "a", &[]);
+    file_index(&root.join("store"), A, &main, "tool");
+    let mut fx = Fx::new(root, &[("a", &a)], &scip(root));
+    fx.sync();
+    let (publisher, event) = Publisher::start_linking_with_for_test(&fx.cfg.index_dir(), link);
+    assert!(event.is_none());
+    let hand = Hand::new(&publisher);
+    let mut worker = fx.worker(&hand);
+    let now = Instant::now();
+    fx.update(&hand);
+    let before = operator(Some(hand.status()), "/readyz", None);
+    NO_LINKS.set(true);
+    assert!(fx.pass(&mut worker, &hand, now));
+    let text = metrics(&hand);
+    assert!(has_line(&text, "lf_scip_available 0"), "{text}");
+    let not_written = "lf_scip_publishes_total{result=\"not_written\"} 1";
+    assert!(has_line(&text, not_written), "{text}");
+    commits(&text, "waiting", 1);
+
+    let (status, body) = operator(Some(hand.status()), "/readyz", None);
+    let ready: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((status, &ready["ready"]), (200, &true.into()));
+    assert_eq!(ready["index"]["scip"], "on");
+    // Nothing in it moves with precise data.
+    assert_eq!((status, body), before);
+
+    NO_LINKS.set(false);
+    assert!(fx.pass(&mut worker, &hand, now + REPAIR_FIRST));
+    let text = metrics(&hand);
+    assert!(has_line(&text, "lf_scip_available 1"), "{text}");
+    commits(&text, "served", 1);
+}
+
+/// The value of each label of the series, with the series' name.
+fn labels(text: &str) -> Vec<String> {
+    let series = text.lines().filter(|l| l.starts_with("lf_scip_"));
+    let named = series.map(|l| l.rsplit_once(' ').unwrap().0.to_string());
+    named.collect()
+}
+
+/// The names in a store are whatever someone has filed there, and errors have
+/// them.
+#[test]
+fn a_refusal_reason_from_the_store_cannot_become_a_label() {
+    let _log = log_sink::alone();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, first) = remote(root, "a", &[]);
+    let (b, second) = remote(root, "b", &[]);
+    let store = root.join("store");
+    let hostile = "x\"} 7\nlf_scip_available{y=\"z.scip";
+    file_index(&store, A, &first, "tool");
+    file_index(&store, "plain/b", &second, "tool");
+    let mut fx = Fx::new(root, &[("a", &a), ("b", &b)], &scip(root));
+    fx.sync();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    let mut worker = fx.worker(&hand);
+    let mut now = Instant::now();
+    fx.update(&hand);
+    assert!(fx.pass(&mut worker, &hand, now));
+    let usual = labels(&metrics(&hand));
+
+    // As an index that is refused by its name and one that is refused by what a
+    // manifest says of it.
+    file_bytes(&store, A, &first, hostile, b"no index");
+    file_bytes(&store, "plain/b", &second, "y.scip", b"no index");
+    let manifest = filed(&store, "plain/b", &second).join("index.json");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let text = text.replace("\"root\":\"\"", &format!("{hostile:?}:{hostile:?}"));
+    std::fs::write(&manifest, text).unwrap();
+    now += PASS_EVERY;
+    let (_, told) = events(|| fx.pass(&mut worker, &hand, now));
+    assert!(
+        told.iter().any(|e| e["event"] == "scip_refused"),
+        "{told:?}"
+    );
+    let text = metrics(&hand);
+    assert_eq!(labels(&text), usual);
+    let is_word = |s: &str| s.bytes().all(|b| b == b'_' || b.is_ascii_lowercase());
+    for name in labels(&text) {
+        let Some((family, label)) = name.split_once('{') else {
+            assert!(is_word(&name), "{name}");
+            continue;
+        };
+        let (label, value) = label
+            .strip_suffix("\"}")
+            .unwrap()
+            .split_once("=\"")
+            .unwrap();
+        assert!([family, label, value].iter().all(|s| is_word(s)), "{name}");
+    }
+    let refused = text
+        .lines()
+        .filter(|l| l.starts_with("lf_scip_refused_total{"));
+    let refused = refused.map(|l| l.rsplit_once(' ').unwrap().1.parse::<u64>().unwrap());
+    assert!(refused.sum::<u64>() >= 2, "{text}");
+}
+
+/// A pass counts a reason of a commit once for as long as it lasts, and a store
+/// that is gone changes nothing of what is known.
+#[test]
+fn the_counters_follow_the_store() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, first) = remote(root, "a", &[]);
+    let (b, second) = remote(root, "b", &[]);
+    let (c, _) = remote(root, "c", &[]);
+    let twice = c.commit(None, &[FILES, ("a.go", "other")]);
+    c.set_ref("refs/heads/main", &twice);
+    let store = root.join("store");
+    file_index(&store, A, &first, "tool");
+    file_index(&store, "plain/b", &second, "tool");
+    std::fs::write(filed(&store, "plain/b", &second).join("x.scip"), b"short").unwrap();
+    let extra = format!("{}[sync]\nfsck_objects = false\n", scip(root));
+    let mut fx = Fx::new(root, &[("a", &a), ("b", &b), ("c", &c)], &extra);
+    fx.sync();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    // Nothing is known before the first pass.
+    let text = metrics(&hand);
+    assert!(has_line(&text, "lf_scip_available 1"), "{text}");
+    for name in ["lf_scip_store_up", "lf_scip_commits"] {
+        assert!(!text.contains(name), "{text}");
+    }
+    let mut worker = fx.worker(&hand);
+    let mut now = Instant::now();
+    // There is no generation yet.
+    assert!(!worker.prepare(now));
+    fx.update(&hand);
+    for _ in 0..3 {
+        now += PASS_EVERY;
+        fx.pass(&mut worker, &hand, now);
+        let text = metrics(&hand);
+        for (state, n) in [("served", 1), ("waiting", 1), ("kept_unlisted", 1)] {
+            commits(&text, state, n);
+        }
+        for line in ["{reason=\"not_ready\"} 1", "{reason=\"unlisted\"} 1"] {
+            let line = format!("lf_scip_refused_total{line}");
+            assert!(has_line(&text, &line), "{line}: {text}");
+        }
+    }
+    std::fs::remove_file(store.join(".lanternfish-store")).unwrap();
+    now += PASS_EVERY;
+    assert!(!fx.pass(&mut worker, &hand, now));
+    let text = metrics(&hand);
+    for line in [
+        "lf_scip_store_up 0",
+        "lf_scip_available 1",
+        "lf_scip_passes_total{result=\"complete\"} 3",
+        "lf_scip_passes_total{result=\"ended_early\"} 1",
+        "lf_scip_passes_total{result=\"skipped\"} 1",
+    ] {
+        assert!(has_line(&text, line), "{line}: {text}");
+    }
+    commits(&text, "served", 1);
+
+    // It is back.
+    std::fs::write(store.join(".lanternfish-store"), b"").unwrap();
+    now += PASS_EVERY;
+    fx.pass(&mut worker, &hand, now);
+    assert!(has_line(&metrics(&hand), "lf_scip_store_up 1"));
+}

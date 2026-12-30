@@ -136,6 +136,8 @@ struct Ops {
     /// The graph builds of this process: with the index role and `[deps]
     /// enabled` only.
     deps: Option<Arc<Mutex<deps_build::DepsStatus>>>,
+    /// The counters of `[scip]`: with the index role and a store only.
+    scip: Option<scip::SharedStatus>,
 }
 
 /// `max_staleness` per configured host, and the default for the rest
@@ -580,6 +582,11 @@ impl OpsSource for Ops {
     fn deps_status(&self) -> Option<deps_build::DepsStatus> {
         let st = self.deps.as_ref()?;
         Some(st.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    fn scip_status(&self) -> Option<scip::ScipStatus> {
+        let status = self.scip.as_ref()?;
+        Some(status.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
     fn bbc_status(&self) -> Vec<ops::BbcOps> {
@@ -1344,6 +1351,8 @@ pub fn run(cfg: Config) -> Result<()> {
         true => DepsThread::start(&cfg)?,
         false => None,
     };
+    let has_scip = cfg.scip.as_ref().is_some_and(|scip| scip.store.is_some());
+    let scip_status = (has(Role::Index) && has_scip).then(scip::SharedStatus::default);
     let index_state = has(Role::Index).then(|| Arc::new(Mutex::new(IndexState::default())));
     if let Some(state) = &index_state {
         let (cfg, wake, serving, state, gate, startup, deps) = (
@@ -1355,12 +1364,14 @@ pub fn run(cfg: Config) -> Result<()> {
             startup.clone(),
             deps.as_ref().map(|d| d.signal.clone()),
         );
+        let scip = scip_status.clone().unwrap_or_default();
         spawn_role("index".into(), died_tx.clone(), move || {
             if !gate.wait(&wake) {
                 return Ok(());
             }
             log::event(LogLevel::Info, "index", "first_round_done", &[]);
-            index_loop(&cfg, &wake, &serving, &state, &startup, deps.as_deref())
+            let deps = deps.as_deref();
+            index_loop(&cfg, &wake, &serving, &state, &startup, deps, scip)
         });
     }
 
@@ -1402,6 +1413,7 @@ pub fn run(cfg: Config) -> Result<()> {
             .as_ref()
             .filter(|_| cfg.deps.enabled)
             .map(|d| d.status.clone()),
+        scip: scip_status,
     });
     {
         let (path, st, stop) = (cfg.store_path(), Staleness::of(&cfg), stop.clone());
@@ -1635,6 +1647,7 @@ fn index_loop(
     state: &Mutex<IndexState>,
     startup: &FirstRound,
     deps: Option<&deps_build::Signal>,
+    scip: scip::SharedStatus,
 ) -> Result<()> {
     index_loop_with(
         cfg,
@@ -1644,6 +1657,7 @@ fn index_loop(
         state,
         startup,
         deps,
+        scip,
     )
 }
 
@@ -1661,9 +1675,11 @@ pub fn index_loop_detached(cfg: &Config, icfg: IndexerConfig, wake: &Wake) -> Re
         &Mutex::new(IndexState::default()),
         &FirstRound::new(0),
         None,
+        scip::SharedStatus::default(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn index_loop_with(
     cfg: &Config,
     icfg: IndexerConfig,
@@ -1672,6 +1688,7 @@ fn index_loop_with(
     state: &Mutex<IndexState>,
     startup: &FirstRound,
     deps: Option<&deps_build::Signal>,
+    status: scip::SharedStatus,
 ) -> Result<()> {
     let run = |scip: Option<&scip::Hand<'_>>| {
         index_runs(cfg, icfg.clone(), wake, serving, state, startup, deps, scip)
@@ -1681,7 +1698,7 @@ fn index_loop_with(
     };
     let (publisher, event) = Publisher::start(&settings.index_dir);
     scip::tell_start(event);
-    let hand = scip::Hand::stopped_by(&publisher, wake.stop_flag());
+    let hand = scip::Hand::stopped_by(&publisher, wake.stop_flag()).counting_in(status);
     /// The worker ends with the loop, however that ends.
     struct End<'a>(&'a scip::Hand<'a>);
     impl Drop for End<'_> {

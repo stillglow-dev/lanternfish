@@ -2,6 +2,14 @@
 //! `/readyz` and `/metrics`. It carries operator signals (generation
 //! numbers, cache counters) and never shares a listener with queries. No
 //! label or body field names a repo, ref, path, principal or query.
+//!
+//! # Who can read it
+//!
+//! With `ops.token`, whoever has that, so the operator and their monitoring.
+//! **Without one, any local user of the machine** (threat model O4, R4), who may
+//! as well be a client with a view of some repositories only. The counts of
+//! `[scip]` are of the whole index, so they are left out then ([`metrics`]), and
+//! `/readyz` says of it only whether it is configured.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -12,6 +20,8 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde_json::json;
+
+use crate::scip::ScipStatus;
 
 /// Content rules served versus configured (D42; content-rules design §14).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,6 +217,12 @@ pub trait OpsSource: Send + Sync {
     /// `[serve.rank]` and the ranked answers served since start (ranking
     /// design §5.3, §5.5), when this process has the serve role.
     fn rank_status(&self) -> Option<RankStatus> {
+        None
+    }
+    /// The counters of `[scip]` (`lf_scip_*`), when this process has the index
+    /// role and a store. They are of the whole index: only for a listener with a
+    /// token.
+    fn scip_status(&self) -> Option<ScipStatus> {
         None
     }
     /// The builds of the dependency graph (`lf_deps_*`), when this process
@@ -475,6 +491,12 @@ async fn readyz(State(st): State<OpsState>, h: HeaderMap) -> Response {
     let store_ok = st.src.store_ok();
     let failing = st.src.refresh_failing_s();
     let index = st.src.index_status();
+    // The configuration alone: whoever probes without a token reads it too, so
+    // nothing here says how it goes. It never changes `ready`.
+    let scip = match st.src.scip_status() {
+        Some(_) => "on",
+        None => "off",
+    };
     let generation = generation.or(index.as_ref().and_then(|i| i.generation));
     let oidc = st.src.oidc_status();
     // OIDC: every token is refused while the key set is missing or too
@@ -521,6 +543,7 @@ async fn readyz(State(st): State<OpsState>, h: HeaderMap) -> Response {
             "withheld_repos": i.withheld_repos,
             "isolated_by_cause": i.isolated_by_cause,
             "compactions_over_limit": i.compactions_over_limit,
+            "scip": scip,
         })),
         "content_rules": st.src.content_rules_status().map(|c| json!({
             "served": {
@@ -1129,15 +1152,77 @@ fn deps_metrics_text(d: &crate::deps_build::DepsStatus) -> String {
     s
 }
 
+/// `lf_scip_*`: numbers of the whole index. Every label value is of an
+/// enumeration in the code. A value that is not known yet has no line.
+fn scip_metrics_text(scip: &ScipStatus) -> String {
+    let mut s = String::new();
+    let mut family = |name: &str, kind: &str, help: &str, values: Vec<(String, u64)>| {
+        if values.is_empty() {
+            return;
+        }
+        s.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
+        for (labels, n) in values {
+            s.push_str(&format!("{name}{labels} {n}\n"));
+        }
+    };
+    let by = |label: &str, counts: Vec<(&'static str, u64)>| -> Vec<(String, u64)> {
+        let each = counts.into_iter();
+        each.map(|(value, n)| (format!("{{{label}=\"{value}\"}}"), n))
+            .collect()
+    };
+    let one = |n: u64| vec![(String::new(), n)];
+    family(
+        "lf_scip_available",
+        "gauge",
+        "Precise navigation data can be put in place (1): files can be hard-linked in the index directory, and the last index update wrote its table or had nothing to write.",
+        one(u64::from(scip.is_available())),
+    );
+    family(
+        "lf_scip_store_up",
+        "gauge",
+        "The index store was there and had something in it in the last pass that looked at it (1).",
+        scip.store_up().map_or(Vec::new(), |up| one(u64::from(up))),
+    );
+    family(
+        "lf_scip_commits",
+        "gauge",
+        "Commits of the whole index by how their precise navigation data stands, by the last pass. One without an index in the store is in no state.",
+        by("state", scip.commits().unwrap_or_default()),
+    );
+    family(
+        "lf_scip_refused_total",
+        "counter",
+        "Times that a commit's indexes, or some of them, were not prepared, by reason. The same reason of a commit counts again only after a pass without it.",
+        by("reason", scip.refused()),
+    );
+    family(
+        "lf_scip_passes_total",
+        "counter",
+        "Passes through the index store by how they ended.",
+        by("result", scip.passes()),
+    );
+    family(
+        "lf_scip_publishes_total",
+        "counter",
+        "Index updates by what became of the precise navigation data in them.",
+        by("result", scip.publishes()),
+    );
+    s
+}
+
 async fn metrics(State(st): State<OpsState>, h: HeaderMap) -> Response {
     if !authorized(&st, &h) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    (
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        metrics_text(st.src.as_ref()),
-    )
-        .into_response()
+    let mut text = metrics_text(st.src.as_ref());
+    // Without a token whoever is on the machine reads this, and a count of the
+    // whole index tells them of repositories that are hidden from them.
+    if st.token.is_some()
+        && let Some(scip) = st.src.scip_status()
+    {
+        text.push_str(&scip_metrics_text(&scip));
+    }
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], text).into_response()
 }
 
 /// The operator router. `token` is the raw operator token (hashed here);

@@ -1930,3 +1930,127 @@ fn a_freed_disk_floor_clears_readiness_and_says_so() {
     assert_eq!(ev[j]["skips"], second_skips, "{}", ev[j]);
     assert_eq!(ev[j]["outcome"], "published", "{}", ev[j]);
 }
+
+/// The operator's counters of `[scip]` are of the whole index, hidden
+/// repositories included, so no answer to a client has them. Every tool that is
+/// listed is called, and whatever else the query listener has. The word alone is
+/// looked for: nothing in this stand has it otherwise. The server's sources must
+/// not name them either.
+#[test]
+fn scip_counts_are_not_in_any_client_answer() {
+    let _serial = common::serial();
+    const OPS: &str = "ops-token-scip-0123456789abcdef0123";
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let s = stand(dir.path(), &["alpha", "beta"]);
+    s.write_config(&["alpha"], 0.05);
+    let (store, token) = (dir.path().join("indexes"), dir.path().join("ops.token"));
+    private_file(&token, OPS);
+    // Of the repository that nobody may see. It is no index, and is refused.
+    let commit = s.remotes["beta"].refs()["refs/heads/main"].clone();
+    let filed = store.join("plain%2Fbeta").join(&commit);
+    std::fs::create_dir_all(&filed).unwrap();
+    std::fs::write(store.join(".lanternfish-store"), b"").unwrap();
+    std::fs::write(filed.join("x.scip"), b"no index").unwrap();
+    let sum = ring::digest::digest(&ring::digest::SHA256, b"no index");
+    let sum: String = sum.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let index = json!({"name": "x.scip", "bytes": 8, "sha256": sum, "root": ""});
+    let manifest = json!({"format": 1, "repo": "plain/beta", "commit": commit, "indexes": [index]});
+    std::fs::write(filed.join("index.json"), manifest.to_string()).unwrap();
+    let text = std::fs::read_to_string(&s.config).unwrap();
+    let text = text.replace(
+        "[ops]\n",
+        &format!("[ops]\ntoken = \"file:{}\"\n", token.display()),
+    );
+    let more = format!(
+        "\n[index.nav]\nenabled = true\n[history]\nenabled = true\n[scip]\nstore = \"{}\"\n",
+        store.display()
+    );
+    std::fs::write(&s.config, text + &more).unwrap();
+    let (d, q) = start(&s);
+    let ops = d.ops.lock().unwrap().clone();
+    eventually(
+        Duration::from_secs(60),
+        "a count of a hidden commit",
+        || {
+            let (_, m) = common::request(&ops, "GET", "/metrics", Some(OPS), b"");
+            let m = String::from_utf8(m).unwrap();
+            m.contains("lf_scip_commits{state=\"refused\"} 1\n")
+                .then_some(())
+        },
+    );
+
+    let clean = |what: &str, body: &str| {
+        assert!(!body.to_lowercase().contains("scip"), "{what}: {body}");
+    };
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "t", "version": "0"}}});
+    clean(
+        "initialize",
+        &common::mcp(&q, Some(ALICE), &init).1.to_string(),
+    );
+    let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+    let (_, listed) = common::mcp(&q, Some(ALICE), &list);
+    clean("tools/list", &listed.to_string());
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert!(tools.len() > 10, "{listed}");
+    let main = "refs/heads/main";
+    let mut answered = 0;
+    for name in tools.iter().map(|t| t["name"].as_str().unwrap()) {
+        let args = match name {
+            "search_code" | "explain_query" => json!({"query": "lft_alpha_seed"}),
+            "glob" => json!({"pattern": "**"}),
+            "list_repos" => json!({}),
+            "lf_nav_definitions" | "lf_nav_references" => json!({"symbol": "seed"}),
+            "compare_revisions" => json!({"repo": "plain/alpha", "base": main, "head": main}),
+            _ => json!({"repo": "plain/alpha", "ref": main, "path": "a.txt"}),
+        };
+        for repo in ["plain/alpha", "plain/beta"] {
+            let args = args.to_string().replace("plain/alpha", repo);
+            let args: Value = serde_json::from_str(&args).unwrap();
+            let (status, v) = tool(&q, ALICE, name, args.clone());
+            answered += usize::from(status == 200);
+            clean(name, &v.to_string());
+            let call = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": name, "arguments": args}});
+            clean(name, &common::mcp(&q, Some(ALICE), &call).1.to_string());
+        }
+    }
+    assert!(answered > 8, "{answered}");
+    let paths = [
+        "/healthz",
+        "/readyz",
+        "/metrics",
+        "/v1/identity",
+        "/v1/whoami",
+        "/",
+    ];
+    for path in paths {
+        for who in [None, Some(ALICE)] {
+            let (_, body) = common::request(&q, "GET", path, who, b"");
+            clean(path, &String::from_utf8_lossy(&body));
+        }
+    }
+    drop(d);
+
+    fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            match path.is_dir() {
+                true => sources(&path, out),
+                false => out.push(path),
+            }
+        }
+    }
+    let mut files = Vec::new();
+    let server = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lanternfish-server/src");
+    sources(&server, &mut files);
+    assert!(files.len() > 20);
+    for file in files {
+        let text = std::fs::read(&file).unwrap();
+        let text = String::from_utf8_lossy(&text);
+        for name in ["lf_scip", "scip_status", "ScipStatus", "CommitState"] {
+            assert!(!text.contains(name), "{}: {name}", file.display());
+        }
+    }
+}

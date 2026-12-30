@@ -1,7 +1,7 @@
 //! `[scip]`: precise navigation data in the daemon. A [`Worker`] beside the
 //! index role looks through the index store every [`PASS_EVERY`], and the index
 //! role publishes what it comes to. **Nothing reads the tables yet**: no tool,
-//! no answer, no status and no metric depends on anything here.
+//! no answer and nothing else that a client can see depends on anything here.
 //!
 //! Without a `[scip]` store none of this exists: no thread, no staging directory
 //! and no file. Nothing cleans up either when the store is taken out of the
@@ -98,7 +98,10 @@
 //!
 //! # Who is told
 //!
-//! The operator's log alone, through [`tell`].
+//! The operator alone: by the log, through [`tell`], and by the counters of
+//! [`ScipStatus`]. Those are numbers of the whole index, hidden repositories
+//! included, under names that are fixed in the code. So they are for an operator
+//! who has proved to be one ([`crate::ops`]), and **no client may see them**.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Cursor;
@@ -112,8 +115,10 @@ use anyhow::{Context, Result, bail, ensure};
 use lanternfish_core::{BlobKey, Manifest, SkipRules};
 use lanternfish_index::generation::{Generation, SegmentCache};
 use lanternfish_index::scip::Listing;
-use lanternfish_index::scip::preparer::{Eligible, Kept, RequestId, Served, StorePreparer};
-use lanternfish_index::scip::publish::{Published, Publisher, Request, Wants};
+use lanternfish_index::scip::preparer::{
+    CommitState, Eligible, Kept, Reason, RequestId, Served, StorePreparer,
+};
+use lanternfish_index::scip::publish::{Published, Publisher, Request, Wants, Wrote};
 use lanternfish_index::scip::table::{LogKind, OperatorOnly};
 use lanternfish_index::snapshot::{SnapshotRecord, read_record};
 use lanternfish_nav::scip_store::DirStore;
@@ -206,6 +211,150 @@ impl Refs {
     }
 }
 
+// -------------------------------------------------------------- counters
+
+/// How a pass ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassResult {
+    /// It looked at every commit.
+    Complete,
+    /// The store went away, or had nothing at all any more.
+    EndedEarly,
+    /// It was not to be known what is served, or the worker panicked: nothing
+    /// came of it.
+    Skipped,
+}
+
+impl PassResult {
+    pub const ALL: [PassResult; 3] = [
+        PassResult::Complete,
+        PassResult::EndedEarly,
+        PassResult::Skipped,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PassResult::Complete => "complete",
+            PassResult::EndedEarly => "ended_early",
+            PassResult::Skipped => "skipped",
+        }
+    }
+}
+
+/// What an index update came to for precise data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishResult {
+    /// The table was written, or there was nothing to write.
+    Written,
+    /// There was something to write and no table was, or the update for the
+    /// request failed or was not made.
+    NotWritten,
+    /// See [`Wrote::RefusedOlder`].
+    RefusedOlder,
+    /// The disk floor: the request was refused, or published without what it
+    /// would add.
+    BelowFloor,
+}
+
+impl PublishResult {
+    pub const ALL: [PublishResult; 4] = [
+        PublishResult::Written,
+        PublishResult::NotWritten,
+        PublishResult::RefusedOlder,
+        PublishResult::BelowFloor,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PublishResult::Written => "written",
+            PublishResult::NotWritten => "not_written",
+            PublishResult::RefusedOlder => "refused_older",
+            PublishResult::BelowFloor => "below_floor",
+        }
+    }
+}
+
+/// The operator's view of `[scip]` ([`crate::ops`]): numbers alone, of the whole
+/// index. Every name that goes with one is of an enumeration in the code, and
+/// none is from a store or a repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScipStatus {
+    can_link: bool,
+    /// An update was to write a table and did not, and none has since.
+    is_unwritten: bool,
+    store_up: Option<bool>,
+    /// By [`CommitState::ALL`]; none before the first pass.
+    commits: Option<[u64; CommitState::ALL.len()]>,
+    /// By [`Reason::ALL`].
+    refused: [u64; Reason::ALL.len()],
+    passes: [u64; PassResult::ALL.len()],
+    publishes: [u64; PublishResult::ALL.len()],
+}
+
+/// [`ScipStatus`], shared with the operator listener.
+pub type SharedStatus = Arc<Mutex<ScipStatus>>;
+
+fn with_names<const N: usize>(
+    names: [&'static str; N],
+    counts: [u64; N],
+) -> Vec<(&'static str, u64)> {
+    names.into_iter().zip(counts).collect()
+}
+
+impl ScipStatus {
+    /// Files can be hard-linked in the index directory, and the last update
+    /// wrote a table or had nothing to write.
+    pub fn is_available(&self) -> bool {
+        self.can_link && !self.is_unwritten
+    }
+
+    /// Whether the store was there in the last pass that looked at it; none
+    /// before the first.
+    pub fn store_up(&self) -> Option<bool> {
+        self.store_up
+    }
+
+    /// The commits by state; none before the first pass.
+    pub fn commits(&self) -> Option<Vec<(&'static str, u64)>> {
+        let names = CommitState::ALL.map(CommitState::as_str);
+        self.commits.map(|counts| with_names(names, counts))
+    }
+
+    /// The refusals by reason.
+    pub fn refused(&self) -> Vec<(&'static str, u64)> {
+        with_names(Reason::ALL.map(Reason::as_str), self.refused)
+    }
+
+    /// The passes by how they ended.
+    pub fn passes(&self) -> Vec<(&'static str, u64)> {
+        with_names(PassResult::ALL.map(PassResult::as_str), self.passes)
+    }
+
+    /// The updates by what they came to.
+    pub fn publishes(&self) -> Vec<(&'static str, u64)> {
+        with_names(
+            PublishResult::ALL.map(PublishResult::as_str),
+            self.publishes,
+        )
+    }
+
+    fn count_pass(&mut self, result: PassResult) {
+        self.passes[result as usize] += 1;
+    }
+
+    fn count_publish(&mut self, result: PublishResult) {
+        self.publishes[result as usize] += 1;
+    }
+
+    fn count_refused(&mut self, reasons: &[Reason]) {
+        for reason in reasons {
+            // Whatever is not listed is another.
+            let at = Reason::ALL.iter().position(|of| of == reason);
+            self.refused[at.unwrap_or(Reason::ALL.len() - 1)] += 1;
+        }
+    }
+}
+
 // ----------------------------------------------------------------- hand
 
 /// What the worker and the index role hand each other.
@@ -215,6 +364,7 @@ pub struct Hand<'p> {
     cv: Condvar,
     /// The daemon stops.
     stop: Arc<AtomicBool>,
+    status: SharedStatus,
 }
 
 #[derive(Default)]
@@ -255,12 +405,34 @@ impl<'p> Hand<'p> {
     /// One whose worker ends once `stop` is set. A worker that waits sees that
     /// at [`stop`](Self::stop) only.
     pub fn stopped_by(publisher: &'p Publisher, stop: Arc<AtomicBool>) -> Hand<'p> {
-        Hand {
+        let hand = Hand {
             publisher,
             st: Mutex::default(),
             cv: Condvar::new(),
             stop,
-        }
+            status: SharedStatus::default(),
+        };
+        hand.count(|_| {});
+        hand
+    }
+
+    /// With the counters in `status`, for whoever has it too.
+    pub fn counting_in(mut self, status: SharedStatus) -> Hand<'p> {
+        self.status = status;
+        self.count(|_| {});
+        self
+    }
+
+    /// The counters now.
+    pub fn status(&self) -> ScipStatus {
+        lock(&self.status).clone()
+    }
+
+    fn count(&self, count: impl FnOnce(&mut ScipStatus)) {
+        let mut status = lock(&self.status);
+        // It is found out late when another had the staging directory at first.
+        status.can_link = self.publisher.can_link();
+        count(&mut status);
     }
 
     /// End the worker, in the middle of a pass too.
@@ -306,6 +478,7 @@ impl<'p> Hand<'p> {
             Ok((made, published)) => (Ok(made), Some(published)),
             Err(e) => (Err(e), None),
         };
+        hand.count_published(id.is_some(), published.as_ref());
         match (id, published) {
             (Some(_), published) => hand.answer(published),
             (None, Some(published)) => {
@@ -318,6 +491,22 @@ impl<'p> Hand<'p> {
             (None, None) => {}
         }
         made
+    }
+
+    /// Count what an update came to. One that failed says nothing of precise data
+    /// unless it had a request.
+    fn count_published(&self, is_asked: bool, published: Option<&Published>) {
+        let result = match published.map(Published::wrote) {
+            Some(Wrote::Written) => PublishResult::Written,
+            Some(Wrote::RefusedOlder) => PublishResult::RefusedOlder,
+            Some(Wrote::NotWritten) => PublishResult::NotWritten,
+            None if is_asked => PublishResult::NotWritten,
+            None => return,
+        };
+        self.count(|status| {
+            status.count_publish(result);
+            status.is_unwritten = result == PublishResult::NotWritten;
+        });
     }
 
     fn take(&self, m: &Manifest) -> (Option<RequestId>, Request<'p>) {
@@ -348,6 +537,7 @@ impl<'p> Hand<'p> {
         if waiting.is_some_and(is_it) {
             st.request = None;
             st.result = Some(None);
+            self.count(|status| status.count_publish(PublishResult::NotWritten));
         }
         self.cv.notify_all();
     }
@@ -697,7 +887,11 @@ impl<'h, 'p> Worker<'h, 'p> {
     }
 
     fn pass(&mut self, now: Instant) -> Result<bool, Skipped> {
-        let looked = self.look()?;
+        let looked = self.look().inspect_err(|_| {
+            if !self.hand.is_stopped() {
+                self.hand.count(|s| s.count_pass(PassResult::Skipped));
+            }
+        })?;
         let (eligible, kept) = (&looked.eligible, &looked.kept);
         let kept_too = kept.iter().map(|kept| &kept.of);
         let all: Vec<_> = eligible.iter().chain(kept_too).cloned().collect();
@@ -716,6 +910,18 @@ impl<'h, 'p> Worker<'h, 'p> {
         if self.hand.is_stopped() {
             return Err(STOPPING.into());
         }
+        let result = match (&pass.request, pass.store_up) {
+            (None, _) => PassResult::Skipped,
+            (_, Some(true)) => PassResult::Complete,
+            _ => PassResult::EndedEarly,
+        };
+        let states = pass.request.is_some().then(|| self.preparer.states());
+        self.hand.count(|status| {
+            status.count_pass(result);
+            status.count_refused(&pass.refused);
+            status.store_up = pass.store_up.or(status.store_up);
+            status.commits = states.or(status.commits);
+        });
         let mut told = HashSet::new();
         std::mem::swap(&mut told, &mut self.told);
         self.told = tell(pass.events, &mut told);
@@ -789,6 +995,8 @@ impl<'h, 'p> Worker<'h, 'p> {
             return;
         };
         self.preparer.after_publish(id, &published);
+        let states = self.preparer.states();
+        self.hand.count(|status| status.commits = Some(states));
         self.hand.know_only(&eligible);
         self.last_publish = Some(now);
         let is_unclean = |e: &OperatorOnly| e.clone().for_log().kind == LogKind::Staging;
@@ -849,6 +1057,7 @@ pub(crate) fn run_loop(settings: &Settings, hand: &Hand<'_>, wake: &Wake) {
             "scip_pass_skipped",
             &[("reason", Value::from("the worker panicked"))],
         );
+        hand.count(|status| status.count_pass(PassResult::Skipped));
         lock(&hand.st).request = None;
         let until = Instant::now() + repair_delay(failures);
         while !matches!(hand.wait(until), Woken::Due | Woken::Stopped) {}

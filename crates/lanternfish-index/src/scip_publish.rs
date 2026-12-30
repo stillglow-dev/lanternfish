@@ -389,6 +389,12 @@ impl Publisher {
         (*links, event)
     }
 
+    /// Whether it is known that files can be hard-linked: without that nothing is
+    /// staged and no table is written.
+    pub fn can_link(&self) -> bool {
+        *lock(&self.links) == Links::On
+    }
+
     /// The index directory.
     pub(super) fn dir(&self) -> &Path {
         &self.dir
@@ -854,6 +860,12 @@ impl Request<'_> {
         true
     }
 
+    /// Whether [`leave_out_additions`](Self::leave_out_additions) has left
+    /// something out.
+    pub fn leaves_out(&self) -> bool {
+        !self.unadded.is_empty()
+    }
+
     /// The rows of the table that serves now; none when it cannot be read.
     fn recorded(&self) -> Option<Vec<Row>> {
         let publisher = self.publisher;
@@ -911,8 +923,8 @@ impl Request<'_> {
 }
 
 /// What became of a [`Request`] in a generation that was published. It is for
-/// whoever publishes, and no answer may depend on it: it has no `Display` and
-/// no `Serialize`, and `Debug` shows nothing.
+/// whoever publishes, the operator's log and counters included, and no answer
+/// may depend on it: it has no `Display` and no `Serialize`, and `Debug` shows nothing.
 ///
 /// ```compile_fail,E0277
 /// use lanternfish_index::scip::publish::Published;
@@ -933,6 +945,34 @@ pub struct Published {
     /// The request was older than one that was published before. This is of the
     /// rows of that one.
     pub(super) is_refused: bool,
+    wrote: Wrote,
+    /// The bindings of the commits that have a row in the generation.
+    rows: HashSet<[u8; 32]>,
+}
+
+/// What a publish came to, for a counter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Wrote {
+    /// The generation has the table that was asked for, less what was left out,
+    /// or no commit was to have a row.
+    #[default]
+    Written,
+    /// There were commits to have a row, and there is no table.
+    NotWritten,
+    /// The request was older than one that was published before: the generation
+    /// has the rows of that one.
+    RefusedOlder,
+}
+
+impl Published {
+    pub fn wrote(&self) -> Wrote {
+        self.wrote
+    }
+
+    /// Whether the commit with this binding has a row now.
+    pub(super) fn has_row(&self, binding: &[u8; 32]) -> bool {
+        self.rows.contains(binding)
+    }
 }
 
 impl fmt::Debug for Published {
@@ -1196,6 +1236,10 @@ pub(crate) struct Run<'a> {
     good: Vec<(PathBuf, String, Stamp)>,
     /// The names of the files that the new generation's table names.
     named: HashSet<String>,
+    /// The bindings of the commits that have a row in that table.
+    has_row: HashSet<[u8; 32]>,
+    /// Some commit was to have a row, or it is not known whether.
+    is_wanted: bool,
     events: Vec<OperatorOnly>,
     /// Another publish could do better.
     repair: bool,
@@ -1241,6 +1285,8 @@ impl<'a> Run<'a> {
             linked: HashMap::new(),
             good: Vec::new(),
             named: HashSet::new(),
+            has_row: HashSet::new(),
+            is_wanted: false,
             events: Vec::new(),
             repair: false,
             stage_again: Vec::new(),
@@ -1271,6 +1317,7 @@ impl<'a> Run<'a> {
         run.publisher = Some(request.publisher);
         run.given_up = std::mem::take(&mut request.given_up);
         run.sweep = request.sweep;
+        run.is_wanted |= request.asked.iter().any(|a| !request.is_left_out(&a.row));
         for asked in request.asked.iter().filter(|a| !request.is_gone(&a.row)) {
             let names = match asked.is_current {
                 true => &mut run.asked,
@@ -1316,6 +1363,7 @@ impl<'a> Run<'a> {
                     let why = format!("the rows are not carried over: {}", why.text());
                     self.events.push(not_written(why));
                     self.repair = true;
+                    self.is_wanted = true;
                 }
                 Vec::new()
             }
@@ -1351,6 +1399,7 @@ impl<'a> Run<'a> {
     fn name(&mut self, rows: &[Row]) {
         let files = rows.iter().flat_map(Row::distinct_files);
         self.named = files.map(|f| f.file_name()).collect();
+        self.has_row = rows.iter().map(Row::binding).collect();
     }
 
     /// Whether a generation that is `base` alone has the table that was asked
@@ -1596,6 +1645,11 @@ impl<'a> Run<'a> {
             self.stage_again.clear();
         }
         self.is_published();
+        let wrote = match (is_refused, self.is_wanted && self.has_row.is_empty()) {
+            (true, _) => Wrote::RefusedOlder,
+            (false, true) => Wrote::NotWritten,
+            (false, false) => Wrote::Written,
+        };
         Published {
             events: self.events,
             repair: self.repair.then_some(Repair {
@@ -1603,6 +1657,8 @@ impl<'a> Run<'a> {
             }),
             is_cleared,
             is_refused,
+            wrote,
+            rows: self.has_row,
         }
     }
 
