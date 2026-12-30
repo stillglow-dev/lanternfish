@@ -3493,6 +3493,31 @@ mod tests {
         );
     }
 
+    /// The host's answers the backup remembers (a repository's `ETag`, a
+    /// listing's page token) do not outlive the restore.
+    #[test]
+    fn a_restore_forgets_the_hosts_etags_and_listing_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = default_path(dir.path());
+        let mut s = open(dir.path());
+        add_repo(&mut s, "ga", "r", Visibility::Private);
+        s.conn
+            .execute("UPDATE repo SET meta_etag = 'W/\"1\"'", [])
+            .unwrap();
+        let token = crate::host::PageToken("p2".into());
+        s.set_inventory_cursor(&hid("ga"), "sync", Some(&token), UnixMillis(3))
+            .unwrap();
+        drop(s);
+        restore_at(&path, 10, 20);
+        let s = Store::open(&path).unwrap();
+        let etag: Option<String> = s
+            .conn
+            .query_row("SELECT meta_etag FROM repo", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(etag, None);
+        assert_eq!(s.inventory_cursor(&hid("ga"), "sync").unwrap(), None);
+    }
+
     /// A restored store whose floor is gone counts no sweep at all.
     #[test]
     fn a_restored_store_without_its_floor_fails_closed() {

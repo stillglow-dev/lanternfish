@@ -27,6 +27,7 @@
 //! - group memberships, IdP links, ref classes and ACL layouts deleted
 //!   (operator links and config grants are re-applied from the config at
 //!   start; layouts are derived again by the next repo round);
+//! - the hosts' ETags (`repo.meta_etag`) and listing cursors deleted;
 //! - suspensions kept (they only deny);
 //! - `acl_epoch = max(epoch + 1, now)` (monotonic even though the live
 //!   store's epoch is unknown), with its outbox row;
@@ -519,7 +520,7 @@ pub(super) fn reset_if_marked(conn: &mut Connection, now: UnixMillis) -> Result<
     let repos = tx.execute(
         "UPDATE repo SET perm_state = 'pending',
                          perm_reset_at = MAX(COALESCE(perm_reset_at, ?1), ?1),
-                         perm_as_of = NULL",
+                         perm_as_of = NULL, meta_etag = NULL",
         params![now.0],
     )?;
     tx.execute(
@@ -532,6 +533,9 @@ pub(super) fn reset_if_marked(conn: &mut Connection, now: UnixMillis) -> Result<
     tx.execute("DELETE FROM perm_deny_pending", [])?;
     let idp_links = tx.execute("DELETE FROM account_link WHERE link_source = 'idp'", [])?;
     let enrolled_suspended = reset_enrolled(&tx, &marker, now)?;
+    // Nothing reads the hosts' ETags and page tokens yet; a later reader
+    // must not meet the backup's.
+    tx.execute("DELETE FROM inventory_cursor", [])?;
     tx.execute("DELETE FROM ref_class", [])?;
     tx.execute("DELETE FROM acl_mode", [])?;
     // A persisted structure goes with the class rows it was written with
