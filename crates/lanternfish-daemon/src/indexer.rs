@@ -1404,15 +1404,11 @@ impl Indexer {
         let waiting = scip.and_then(Hand::waiting);
         let done = self.run_all(store, scip);
         if let Some(scip) = scip {
-            let serves = match done {
-                Ok(RunOutcome::Unchanged { .. } | RunOutcome::Published { .. }) => true,
-                // There can be one from before, and what is withdrawn of it does
-                // not wait for room.
-                Ok(RunOutcome::DiskFloor { .. }) => {
-                    matches!(snapshot::read_record(&self.cfg.index_dir), Ok(Some(_)))
-                }
-                _ => false,
-            };
+            // Whatever became of the run: there can be a generation from before,
+            // which the worker looks at, and what is withdrawn of it waits for no
+            // run that succeeds.
+            let rec = snapshot::read_record(&self.cfg.index_dir);
+            let serves = matches!(rec, Ok(Some(_)));
             scip.run_ended(waiting, serves);
         }
         done

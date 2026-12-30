@@ -33,6 +33,7 @@ use lanternfish_index::scip::publish::{Publisher, STAGING_DIR};
 use lanternfish_index::scip::table::{Opened, Table};
 use lanternfish_index::scip::{Listing, View};
 use lanternfish_index::snapshot::{read_manifest_copy, read_record};
+use lanternfish_nav::{ParseBackend, WorkerCommand, WorkerConfig};
 use lanternfish_scm::driver::SyncLoop;
 use lanternfish_scm::gitx::{GitCred, GitOptions};
 use lanternfish_scm::model::UnixMillis;
@@ -1762,4 +1763,46 @@ fn the_counters_follow_the_store() {
     now += PASS_EVERY;
     fx.pass(&mut worker, &hand, now);
     assert!(has_line(&metrics(&hand), "lf_scip_store_up 1"));
+}
+
+/// A daemon that starts with a generation and whose runs all fail, for want of a
+/// parser and by an error: its worker begins all the same. Without a generation
+/// there is nothing for it to look at.
+#[test]
+fn the_worker_begins_though_every_run_fails() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, first) = remote(root, "a", &[]);
+    file_index(&root.join("store"), A, &first, "tool");
+    let mut fx = Fx::new(root, &[("a", &a)], &scip(root));
+    fx.sync();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    fx.with_free(0);
+    let made = fx.update(&hand);
+    assert!(matches!(made, RunOutcome::DiskFloor { .. }), "{made:?}");
+    assert!(!hand.serves_for_test());
+
+    fx.ix = indexer(&fx.cfg);
+    fx.update(&hand);
+    let next = a.commit(Some(&first), &[&[FILES], MORE].concat());
+    a.set_ref("refs/heads/main", &next);
+    fx.sync();
+    let hand = Hand::new(&publisher);
+    let command = WorkerCommand {
+        program: root.join("no-parser"),
+        args: Vec::new(),
+    };
+    fx.ix.cfg.nav.as_mut().unwrap().backend = ParseBackend::Worker(WorkerConfig::new(command));
+    let made = fx.update(&hand);
+    assert!(matches!(made, RunOutcome::NavInfra { .. }), "{made:?}");
+    assert!(hand.serves_for_test());
+    assert!(fx.worker(&hand).prepare(Instant::now()));
+
+    let hand = Hand::new(&publisher);
+    let copies = fx.cfg.index_dir().join("manifests");
+    std::fs::rename(&copies, root.join("manifests")).unwrap();
+    assert!(fx.ix.run_with(&fx.store, Some(&hand)).is_err());
+    assert!(hand.serves_for_test());
 }

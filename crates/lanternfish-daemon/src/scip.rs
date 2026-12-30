@@ -561,6 +561,12 @@ impl<'p> Hand<'p> {
         lock(&self.st).known.len()
     }
 
+    /// Whether the worker is told that there is a generation (tests).
+    #[cfg(feature = "test-seams")]
+    pub fn serves_for_test(&self) -> bool {
+        lock(&self.st).serves
+    }
+
     /// Only these have a row.
     fn know_only(&self, eligible: &[Eligible]) {
         lock(&self.st).known = eligible.to_vec();
