@@ -83,6 +83,15 @@
 //!
 //! - **Decide what is eligible.** Nothing here asks who may see what. A commit
 //!   that is not given has no row in what is published, whatever it had.
+//! - **Never pass an empty list because of an error.** An empty list withdraws
+//!   every row, and one that is cut short withdraws what it lacks. A caller that
+//!   cannot tell what is eligible leaves the pass out.
+//! - **Check the ref when a row answers.** Several refs of one commit make one
+//!   row, and the row does not say which of them was eligible
+//!   ([`Eligible::ref_name`]). A commit that is eligible by one ref has its row
+//!   for a caller who comes by another. So whoever reads a row for an answer
+//!   first checks that the ref of the answering row is itself eligible, and then
+//!   who may see it.
 //! - **Run one staging process for an index directory.** What another one has
 //!   staged is taken for a leftover here and is swept. A pass holds the staging
 //!   lock from the first commit that it prepares to the last, so a second process
