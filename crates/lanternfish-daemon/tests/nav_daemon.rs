@@ -36,7 +36,7 @@ use lanternfish_daemon::indexer::{
 use lanternfish_daemon::sync::{HostSync, inventory, plain_budget, plain_perm_sweep, revive};
 use lanternfish_index::nav::{NAV_FILE, NavBuild, NavView};
 use lanternfish_index::scip::prepared::file_name;
-use lanternfish_index::scip::table::{TABLE_FILE, TABLE_TMP_FILE};
+use lanternfish_index::scip::table::TABLE_FILE;
 use lanternfish_index::snapshot::{self, CURRENT_FILE};
 use lanternfish_nav::{ParseBackend, WorkerCommand, WorkerConfig};
 use lanternfish_scm::driver::SyncLoop;
@@ -935,7 +935,12 @@ fn nav_files_are_not_compaction_input() {
     }
     // Nor are a SCIP table and its prepared files, whole or being written.
     let prepared = file_name(&[7; 32]);
-    let scip = [TABLE_FILE, TABLE_TMP_FILE, &prepared, ".prepared-1-0.tmp"];
+    let scip = [
+        TABLE_FILE,
+        &prepared,
+        ".lanternfish-tmp-scip.lfscip-0123456789abcdef",
+        ".lanternfish-tmp-lfprep-0123456789abcdef",
+    ];
     for f in segs.iter().flat_map(|s| scip.map(|f| s.join(f))) {
         std::fs::write(f, [0; 5000]).unwrap();
     }

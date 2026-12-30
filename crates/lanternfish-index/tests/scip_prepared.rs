@@ -10,7 +10,7 @@ use std::process::{Command, Output};
 
 use lanternfish_index::scip::prepared::{
     MAX_RECORD_BYTES, OpenError, PreparedFile, RecordError, StoredForTest, Written, file_name,
-    lookup_in,
+    lookup_in_for_test as lookup_in,
 };
 use lanternfish_index::scip::{
     Label, Limits, MAX_PLACES, Outcome, Place, Prepared, Preparer, View, lookup,
@@ -64,7 +64,7 @@ impl OnDisk {
     }
 
     fn open(&self) -> PreparedFile {
-        PreparedFile::open(&self.path(), &self.written.name).unwrap()
+        PreparedFile::open_for_test(&self.path(), &self.written.name).unwrap()
     }
 }
 
@@ -100,7 +100,8 @@ const AT_LEN: usize = 96;
 const AT_PLACES: usize = 104;
 const AT_LISTS: usize = 112;
 const AT_LIST_COUNT: usize = 120;
-const AT_ZERO: usize = 124;
+const AT_DROPPED: usize = 124;
+const DROPPED: usize = 32;
 const LIST: usize = 40;
 const PLACE: usize = 12;
 const IN_FIRST: usize = 0;
@@ -137,7 +138,10 @@ fn name_of(b: &[u8]) -> [u8; 32] {
     h.update(&b[..HEADER]);
     h.update(blake3::hash(&b[lists.min(entries)..entries]).as_bytes());
     h.update(blake3::hash(&b[entries.min(paths)..paths]).as_bytes());
-    h.update(blake3::hash(&b[paths..]).as_bytes());
+    let dropped = u32_at(b, AT_DROPPED).saturating_mul(DROPPED);
+    let dropped = b.len().saturating_sub(dropped).max(paths);
+    h.update(blake3::hash(&b[paths..dropped]).as_bytes());
+    h.update(blake3::hash(&b[dropped..]).as_bytes());
     *h.finalize().as_bytes()
 }
 
@@ -167,7 +171,7 @@ fn open_as(b: &[u8], name: &[u8; 32]) -> Result<PreparedFile, OpenError> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(file_name(name));
     fs::write(&path, b).unwrap();
-    PreparedFile::open(&path, name)
+    PreparedFile::open_for_test(&path, name)
 }
 
 /// Whether `b`, under the name of what it is, is refused as no prepared file.
@@ -270,6 +274,7 @@ fn stored_bytes_do_not_depend_on_a_file_outside_the_listing() {
     let many: Vec<_> = (0..=MAX_PLACES as u64)
         .map(|i| occ(&[i, 0, 4], SYM, DEF))
         .collect();
+    assert_eq!(u32_at(&one.1, AT_DROPPED), 0);
     // Before, between and after the listed paths.
     for path in ["Z.go", "aa.go", "withheld.go"] {
         for (what, parts) in [
@@ -281,6 +286,65 @@ fn stored_bytes_do_not_depend_on_a_file_outside_the_listing() {
             assert_eq!(with(&[doc(path, UTF8, parts)]), one, "{path}: {what}");
         }
     }
+}
+
+/// A document of `path` with one more row than a record can have, all of the
+/// symbol that it defines first.
+fn over_the_cap(path: &str) -> (String, Vec<u8>) {
+    const ROWS: usize = MAX_RECORD_BYTES / 13;
+    let occs: Vec<_> = (0..ROWS as u64)
+        .map(|i| occ(&[0, i * 2, i * 2 + 1], "s . . . big.", u64::from(i == 0)))
+        .collect();
+    ("x ".repeat(ROWS), doc(path, UTF8, &occs))
+}
+
+/// The list of dropped paths is of listed files alone: one outside the listing
+/// whose record would be over the cap moves nothing, whether or not a listed
+/// one is there.
+#[test]
+fn dropped_paths_do_not_depend_on_a_file_outside_the_listing() {
+    let (content, big) = over_the_cap("big.go");
+    let (_, outside) = over_the_cap("withheld.go");
+    let own = doc("a.go", UTF8, &[occ(&[0, 5, 9], SYM, DEF)]);
+    let mut limits = Limits::default();
+    limits.reader.doc_occurrences = MAX_RECORD_BYTES;
+    let bytes = |tree: &Tree, docs: &[&[u8]]| {
+        let docs: Vec<_> = docs.iter().map(|d| d.to_vec()).collect();
+        let (_d, s) = store();
+        file_indexes(&s, REPO, C1, &[("x.scip", "", &index(&docs))]);
+        let mut preparer = Preparer::with_limits(limits);
+        let p = prepared_of(tree.prepare_with(&mut preparer, &s, REPO, C1).0);
+        let disk = OnDisk::new(&p);
+        (disk.written.not_stored, disk.bytes())
+    };
+    let small = ("a.go", &b"func Open() {}\n"[..]);
+    let without = Tree::new(&[small]);
+    let one = bytes(&without, &[&own]);
+    assert_eq!((one.0, u32_at(&one.1, AT_DROPPED)), (0, 0));
+    assert_eq!(bytes(&without, &[&own, &outside]), one);
+
+    let with = Tree::new(&[small, ("big.go", content.as_bytes())]);
+    let one = bytes(&with, &[&own, &big]);
+    assert_eq!((one.0, u32_at(&one.1, AT_DROPPED)), (1, 1));
+    assert_eq!(bytes(&with, &[&own, &big, &outside]), one);
+
+    // The list is exactly the entries without a record: no other hash, none
+    // left out and none more.
+    let good = one.1;
+    assert!(!refused(&good));
+    let at = good.len() - DROPPED;
+    let mut other = good.clone();
+    other[at] ^= 1;
+    assert!(refused(&other));
+    let mut fewer = good[..at].to_vec();
+    put(&mut fewer, AT_LEN, &(at as u64).to_le_bytes());
+    put(&mut fewer, AT_DROPPED, &0u32.to_le_bytes());
+    assert!(refused(&fewer));
+    let mut more = [&good[..], &[0xff; DROPPED]].concat();
+    let len = more.len() as u64;
+    put(&mut more, AT_LEN, &len.to_le_bytes());
+    put(&mut more, AT_DROPPED, &2u32.to_le_bytes());
+    assert!(refused(&more));
 }
 
 #[test]
@@ -589,7 +653,11 @@ fn a_record_over_the_cap_is_not_stored_and_is_counted() {
     assert_eq!(disk.written.not_stored, 1);
     // All of its lists are used by `wide.go` too: only the record is gone.
     let stored = OnDisk::new(&at_the_cap("caps/fifteen.go").1).written.bytes;
-    assert_eq!(disk.written.bytes, stored + 1 - MAX_RECORD_BYTES as u64);
+    let hash = DROPPED as u64;
+    assert_eq!(
+        disk.written.bytes,
+        stored + 1 + hash - MAX_RECORD_BYTES as u64
+    );
     let file = disk.open();
     let stored = file.stored_for_test("caps/fifteen1.go").unwrap();
     assert_eq!(stored, StoredForTest::TooLarge);
@@ -645,11 +713,11 @@ fn a_header_that_is_not_this_formats_is_refused() {
             assert!(refused(&b), "{at}: {v}");
         }
     }
-    // There are three entries and two lists.
+    // There are three entries, two lists and no dropped path.
     for (at, others) in [
         (AT_COUNT, [0, 2, 4, u32::MAX]),
         (AT_LIST_COUNT, [0, 1, 3, u32::MAX]),
-        (AT_ZERO, [1, 1 << 8, 1 << 16, 1 << 24]),
+        (AT_DROPPED, [1, 2, 1025, u32::MAX]),
     ] {
         for n in others {
             let mut b = good.clone();
@@ -731,13 +799,13 @@ fn a_renamed_file_is_refused() {
     let renamed = open_as(&disk.bytes(), &other);
     assert!(matches!(renamed, Err(OpenError::Invalid(_))), "{renamed:?}");
     // What is not there is another failure, and a link is not followed.
-    let gone = PreparedFile::open(&disk.dir.path().join("gone"), &disk.written.name);
+    let gone = PreparedFile::open_for_test(&disk.dir.path().join("gone"), &disk.written.name);
     assert!(matches!(gone, Err(OpenError::Io(_))), "{gone:?}");
     let link = disk.dir.path().join("link");
     std::os::unix::fs::symlink(disk.path(), &link).unwrap();
-    assert!(PreparedFile::open(&link, &disk.written.name).is_err());
+    assert!(PreparedFile::open_for_test(&link, &disk.written.name).is_err());
     assert!(matches!(
-        PreparedFile::open(disk.dir.path(), &disk.written.name),
+        PreparedFile::open_for_test(disk.dir.path(), &disk.written.name),
         Err(OpenError::Invalid(_))
     ));
 }
@@ -988,7 +1056,7 @@ fn a_kill_before_the_rename_leaves_no_file_under_the_final_name() {
     // Written again over itself, and over a file gone bad.
     fs::write(&path, b"bad").unwrap();
     p.write_file(dir.path()).unwrap();
-    PreparedFile::open(&path, &again.name).unwrap();
+    PreparedFile::open_for_test(&path, &again.name).unwrap();
 
     // A full disk, before there is a temporary file and after: nothing under
     // any name.
@@ -1008,6 +1076,6 @@ fn a_kill_before_the_rename_leaves_no_file_under_the_final_name() {
     let out = child(dir.path(), &[(TEST_ENOSPC_AT_ENV, "2")]);
     assert!(!out.status.success(), "{out:?}");
     assert_eq!(names(dir.path()), only);
-    PreparedFile::open(&dir.path().join(&name), &want.written.name).unwrap();
+    PreparedFile::open_for_test(&dir.path().join(&name), &want.written.name).unwrap();
     assert_eq!(p.write_file(dir.path()).unwrap(), want.written);
 }

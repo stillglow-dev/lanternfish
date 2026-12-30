@@ -1163,6 +1163,9 @@ struct Said<L> {
     /// The definitions of what is there, once for each symbol or label. Two
     /// may be the same.
     lists: Vec<L>,
+    /// What was said of the file was lost, in whole or in part: it could have
+    /// disagreed with the rest, so there is no label.
+    dropped: bool,
 }
 
 impl<L> Default for Said<L> {
@@ -1170,6 +1173,16 @@ impl<L> Default for Said<L> {
         Said {
             bound: Vec::new(),
             lists: Vec::new(),
+            dropped: false,
+        }
+    }
+}
+
+impl<L> Said<L> {
+    fn dropped() -> Said<L> {
+        Said {
+            dropped: true,
+            ..Said::default()
         }
     }
 }
@@ -1181,7 +1194,8 @@ fn told(definitions: &[Definition]) -> &[Definition] {
 }
 
 /// Where [`decide`] has its data from: memory, a prepared file, or the files
-/// that a table names for a commit. A source only says what is there. What that comes to is not for it to judge.
+/// that a table names for a commit. A source only says what is there. What
+/// that comes to is not for it to judge.
 trait Source {
     type Error;
     /// The definitions of one symbol.
@@ -1223,6 +1237,9 @@ fn decide<S: Source>(
     }
     let still = |path: &str, id: &BlobKey| view.listing.content_id(path) == Some(id);
     let said = source.said(path, &range)?;
+    if said.dropped {
+        return Ok(Label::None);
+    }
     if !said.bound.iter().all(|id| still(path, id)) {
         return Ok(Label::None);
     }

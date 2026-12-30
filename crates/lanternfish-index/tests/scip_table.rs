@@ -11,13 +11,16 @@ use std::sync::OnceLock;
 
 use common::{ref_at, repo_entry, tree_commit};
 use lanternfish_core::{Engine, Manifest};
-use lanternfish_index::scip::prepared::{TMP_PREFIX, Written, file_name};
-use lanternfish_index::scip::table::{
-    self, Commit, Event, Linked, Looked, MAX_FILES, MAX_ROW_FILES, MAX_ROWS, MAX_TABLE_BYTES,
-    OffReason, Opened, Produced, Row, Segment, TABLE_FILE, TABLE_TMP_FILE, Table, TableFile,
-    WriteError,
+use lanternfish_index::scip::prepared::{
+    MAX_RECORD_BYTES, PreparedFile, Written, file_name, lookup_in_for_test,
 };
-use lanternfish_index::scip::{Label, MAX_PLACES, Outcome, Prepared, View, lookup};
+use lanternfish_index::scip::table::{
+    self, Commit, Linked, LogKind, LogRecord, MAX_ROW_FILES, MAX_ROWS, Opened, OperatorOnly,
+    Produced, Row, Segment, TABLE_FILE, Table, TableFile, WriteError, root_hash,
+};
+use lanternfish_index::scip::{
+    Label, Limits, MAX_PLACES, Outcome, Prepared, Preparer, View, lookup,
+};
 use lanternfish_index::snapshot::{CURRENT_FILE, SEGMENTS_DIR, read_record};
 use lanternfish_index::update::{TEST_COUNT_FAULTS_ENV, TEST_CRASH_AT_ENV, TEST_ENOSPC_AT_ENV};
 use lanternfish_index::{SpikeEngine, nav};
@@ -131,39 +134,58 @@ fn row(tree: &Tree, repo: &str, commit: &str, files: &[(&Written, Linked)]) -> R
 fn on(segment: &Segment) -> Table {
     match Table::open(segment) {
         Opened::On(t) => t,
-        Opened::Off(why) => panic!("{:?}", why.for_log()),
+        Opened::Off(why) => panic!("{}", why.for_log().text),
     }
 }
 
 /// Why nothing of `segment` is served. What it shows to one who does not ask
 /// for the operator's log is nothing.
-fn off(segment: &Segment) -> OffReason {
+fn off(segment: &Segment) -> LogRecord {
     let opened = Table::open(segment);
     assert!(matches!(opened, Opened::Off(_)), "a row is served");
     assert_eq!(format!("{opened:?}"), "Off(OperatorOnly(..))");
     match opened {
-        Opened::Off(why) => why.for_log().clone(),
+        Opened::Off(why) => why.for_log(),
         Opened::On(_) => unreachable!(),
     }
+}
+
+/// That the table itself is why nothing is served, and what of it.
+#[track_caller]
+fn is_table(why: &LogRecord, text: &str) {
+    assert_eq!(why.kind, LogKind::Table, "{}", why.text);
+    assert_eq!(why.file, None);
+    assert!(why.text.contains(text), "{} is not {text}", why.text);
+}
+
+/// The names in `dir` of temporary files.
+fn temporary(dir: &Path) -> Vec<String> {
+    let names = fs::read_dir(dir).unwrap();
+    let names = names.map(|e| e.unwrap().file_name().into_string().unwrap());
+    names
+        .filter(|n| n.starts_with(".lanternfish-tmp-"))
+        .collect()
 }
 
 /// What `table` says of `Open` in `use.go`.
 fn label(table: &Table, tree: &Tree, repo: &str, commit: &str) -> Label {
     let view = View::new(repo, commit, &tree.listing);
-    let commit = table.commit(view);
-    assert!(commit.event.is_none());
-    let Some(commit) = commit.found else {
+    let (commit, event) = table.commit(view);
+    assert!(event.is_none());
+    let Some(commit) = commit else {
         return Label::None;
     };
-    let looked = table::lookup(&commit, view, "use.go", 2..6);
-    assert!(looked.event.is_none());
-    looked.found
+    let (label, event) = table::lookup(&commit, view, "use.go", 2..6);
+    assert!(event.is_none());
+    label
 }
 
 // ------------------------------------------------------------------- tests
 
 /// Two good rows, one with its file here and one with its file in the base;
-/// then one thing is wrong with one file, and neither is served.
+/// then one thing is wrong with one file, and once that is found neither is
+/// served: a file that is not there or has another size is found at once, any
+/// other when it is first used.
 #[test]
 fn a_table_with_one_bad_file_serves_no_row() {
     let tree = tree();
@@ -187,9 +209,19 @@ fn a_table_with_one_bad_file_serves_no_row() {
         (s, path, here, below)
     };
     // The reason names the file, for the operator only.
-    let refused = |s: &Segments, what: &str| match off(&s.overlay()) {
-        OffReason::File { name, why } => (name, why),
-        other => panic!("{what}: {other:?}"),
+    let refused = |s: &Segments, repo: &str, commit: &str, what: &str| {
+        let why = match Table::open(&s.overlay()) {
+            Opened::Off(why) => why.for_log(),
+            Opened::On(table) => {
+                let (found, event) = table.commit(View::new(repo, commit, &tree.listing));
+                assert!(found.is_none(), "{what}");
+                assert!(!table.is_on(), "{what}");
+                assert_eq!(label(&table, &tree, FORK, C1), Label::None, "{what}");
+                event.expect(what).for_log()
+            }
+        };
+        assert_eq!(why.kind, LogKind::File, "{what}: {}", why.text);
+        (why.file.unwrap(), why.text)
     };
 
     // The file on disk is not what it was.
@@ -217,7 +249,13 @@ fn a_table_with_one_bad_file_serves_no_row() {
     for (what, harm) in &harms {
         let (s, path, here, _) = good();
         harm(&path);
-        assert_eq!(refused(&s, what).0, file_name(&here.name), "{what}");
+        // Seen without a look into the file.
+        assert_eq!(off(&s.overlay()).kind, LogKind::File, "{what}");
+        assert_eq!(
+            refused(&s, REPO, C1, what).0,
+            file_name(&here.name),
+            "{what}"
+        );
     }
     // Any byte of its header.
     let (s, path, ..) = good();
@@ -225,10 +263,10 @@ fn a_table_with_one_bad_file_serves_no_row() {
         let mut b = bytes.clone();
         b[at] ^= 1;
         fs::write(&path, &b).unwrap();
-        refused(&s, &format!("header byte {at}"));
+        refused(&s, REPO, C1, &format!("header byte {at}"));
     }
     fs::write(&path, &bytes).unwrap();
-    on(&s.overlay());
+    assert_eq!(label(&on(&s.overlay()), &tree, REPO, C1), def);
 
     // The table says something else of a file that is good.
     let (s, _, here, below) = good();
@@ -237,34 +275,34 @@ fn a_table_with_one_bad_file_serves_no_row() {
         ..here.clone()
     };
     let (more, less) = (sized(1), sized(-1));
-    let of = |repo, commit, w: &Written, linked| row(&tree, repo, commit, &[(w, linked)]);
-    let second = of(FORK, C1, &below, Linked::Base);
-    for (what, bad, why) in [
-        ("larger", of(REPO, C1, &more, Linked::Here), "another size"),
-        ("smaller", of(REPO, C1, &less, Linked::Here), "another size"),
+    let second = row(&tree, FORK, C1, &[(&below, Linked::Base)]);
+    for (what, (repo, commit, file, linked), why) in [
+        ("larger", (REPO, C1, &more, Linked::Here), "another size"),
+        ("smaller", (REPO, C1, &less, Linked::Here), "another size"),
         (
             "another commit's",
-            of(REPO, C2, &here, Linked::Here),
+            (REPO, C2, &here, Linked::Here),
             "bound to another commit",
         ),
         (
             "another repository's",
-            of("h/acme/web", C1, &here, Linked::Here),
+            ("h/acme/web", C1, &here, Linked::Here),
             "bound to another commit",
         ),
         (
             "in the base, not here",
-            of(REPO, C1, &below, Linked::Here),
+            (REPO, C1, &below, Linked::Here),
             "No such file",
         ),
         (
             "here, not in the base",
-            of(REPO, C1, &here, Linked::Base),
+            (REPO, C1, &here, Linked::Base),
             "No such file",
         ),
     ] {
+        let bad = row(&tree, repo, commit, &[(file, linked)]);
         table::write(&s.overlay(), &[bad, second.clone()]).unwrap();
-        let got = refused(&s, what).1;
+        let got = refused(&s, repo, commit, what).1;
         assert!(got.contains(why), "{what}: {got}");
     }
 }
@@ -290,10 +328,10 @@ fn a_table_answers_as_memory_does() {
         (REPO, C1, &other, false),
     ] {
         let view = View::new(repo, commit, &tree.listing);
-        let found = table.commit(view);
-        assert!(found.event.is_none());
-        assert_eq!(found.found.is_some(), known, "{repo} {commit}");
-        let Some(found) = found.found else {
+        let (found, event) = table.commit(view);
+        assert!(event.is_none());
+        assert_eq!(found.is_some(), known, "{repo} {commit}");
+        let Some(found) = found else {
             assert_eq!(lookup(&own, view, "use.go", 2..6), Label::None);
             continue;
         };
@@ -304,17 +342,17 @@ fn a_table_answers_as_memory_does() {
             ("use.go", 1..6, false),
             ("gone.go", 2..6, false),
         ] {
-            let looked = table::lookup(&found, view, path, range.clone());
-            assert!(looked.event.is_none());
+            let (got, event) = table::lookup(&found, view, path, range.clone());
+            assert!(event.is_none());
             let want = if labelled { &def } else { &Label::None };
-            assert_eq!(&looked.found, want, "{path} {range:?}");
-            assert_eq!(looked.found, lookup(&own, view, path, range));
+            assert_eq!(&got, want, "{path} {range:?}");
+            assert_eq!(got, lookup(&own, view, path, range));
         }
         // The files of one commit say nothing of another.
         for (repo, commit) in [(FORK, C1), (REPO, C2)] {
             let view = View::new(repo, commit, &tree.listing);
-            let looked = table::lookup(&found, view, "use.go", 2..6);
-            assert_eq!(looked.found, Label::None);
+            let (got, _) = table::lookup(&found, view, "use.go", 2..6);
+            assert_eq!(got, Label::None);
         }
     }
     // A table without a row serves, and has nothing.
@@ -374,19 +412,20 @@ fn several_files_of_a_commit_answer_as_several_indexes_do() {
             .collect();
         let files: Vec<_> = written.iter().map(|w| (w, Linked::Here)).collect();
         table::write(&s.base(), &[row(&tree, REPO, C1, &files)]).unwrap();
-        let commit = on(&s.base()).commit(view).found.unwrap();
+        let table = on(&s.base());
+        let commit = table.commit(view).0.unwrap();
         for (path, len) in [("a.go", 15), ("b.go", 15), ("use.go", 16)] {
             for start in 0..len {
                 for end in start..=len {
-                    let looked = table::lookup(&commit, view, path, start..end);
-                    assert!(looked.event.is_none());
+                    let (got, event) = table::lookup(&commit, view, path, start..end);
+                    assert!(event.is_none());
                     let want = lookup(&memory, view, path, start..end);
                     met[match want {
                         Label::None => 0,
                         Label::Places(_) => 1,
                         Label::TooMany => 2,
                     }] += 1;
-                    assert_eq!(looked.found, want, "{path} {start}..{end}");
+                    assert_eq!(got, want, "{path} {start}..{end}");
                 }
             }
         }
@@ -424,15 +463,15 @@ fn a_withdrawn_index_does_not_return() {
     // Nor when the newest table is off, or there is none.
     let path = s.overlay.join(TABLE_FILE);
     fs::write(&path, b"x").unwrap();
-    assert!(matches!(off(&s.overlay()), OffReason::Table(_)));
+    is_table(&off(&s.overlay()), "cut short");
     fs::remove_file(&path).unwrap();
-    assert_eq!(off(&s.overlay()), OffReason::NoTable);
+    assert_eq!(off(&s.overlay()).kind, LogKind::NoTable);
 
     // By construction: a lookup is given one table and no segment, and the
     // answer is made from what that one gave.
-    let _: for<'a, 'b> fn(&'a Table, View<'b>) -> Looked<Option<Commit>> = Table::commit;
-    let _: for<'a, 'b> fn(&'a Commit, View<'b>, &str, Range<usize>) -> Looked<Label> =
-        table::lookup;
+    type Told<T> = (T, Option<OperatorOnly>);
+    let _: for<'a, 'b> fn(&'a Table, View<'b>) -> Told<Option<Commit<'a>>> = Table::commit;
+    let _: fn(&Commit<'_>, View<'_>, &str, Range<usize>) -> Told<Label> = table::lookup;
 }
 
 /// A file goes bad after its table was opened: off for every commit, said
@@ -450,32 +489,118 @@ fn a_file_that_goes_bad_later_turns_the_table_off_for_good() {
     table::write(&s.base(), &rows).unwrap();
     let table = on(&s.base());
     let view = |repo| View::new(repo, C1, &tree.listing);
-    let before = table.commit(view(REPO)).found.unwrap();
+    let before = table.commit(view(FORK)).0.unwrap();
+    let found = |c: &Commit| table::lookup(c, view(FORK), "use.go", 2..6);
+    assert!(matches!(found(&before), (Label::Places(_), None)));
+    assert!(table.is_on());
 
     let path = s.base.join(file_name(&here.name));
     let bytes = fs::read(&path).unwrap();
     fs::remove_file(&path).unwrap();
-    let looked = table.commit(view(REPO));
-    assert!(looked.found.is_none());
-    assert_eq!(
-        format!("{looked:?}"),
-        "Looked { found: None, event: Some(OperatorOnly(..)) }"
-    );
-    let event = looked.event.unwrap();
-    let Event::Off(OffReason::File { name, .. }) = event.for_log() else {
-        panic!("{:?}", event.for_log());
-    };
-    assert_eq!(*name, file_name(&here.name));
+    // Not found before the file is used.
+    assert!(matches!(found(&before), (Label::Places(_), None)));
+    let (gone, event) = table.commit(view(REPO));
+    assert!(gone.is_none() && !table.is_on());
+    assert_eq!(format!("{event:?}"), "Some(OperatorOnly(..))");
+    let event = event.unwrap().for_log();
+    assert_eq!(event.kind, LogKind::File);
+    assert_eq!(event.file, Some(file_name(&here.name)));
 
     fs::write(&path, &bytes).unwrap();
     for repo in [REPO, FORK] {
-        let looked = table.commit(view(repo));
-        assert!(looked.found.is_none() && looked.event.is_none(), "{repo}");
+        assert!(matches!(table.commit(view(repo)), (None, None)), "{repo}");
     }
-    // What was opened before is still whole.
-    let looked = table::lookup(&before, view(REPO), "use.go", 2..6);
-    assert!(matches!(looked.found, Label::Places(_)));
-    on(&s.base());
+    // Nor for whoever had the files of another commit open.
+    assert_eq!(found(&before), (Label::None, None));
+    assert!(!table.is_on());
+    assert!(on(&s.base()).is_on());
+}
+
+/// A file is verified on its first use and not again, unless it is another by
+/// then: one that says the same is good, and one that does not turns the table
+/// off.
+#[test]
+fn a_file_is_verified_once_for_an_opened_table() {
+    let tree = tree();
+    let s = Segments::new();
+    let here = prepared(REPO, C1).write_file(&s.base).unwrap();
+    let other = prepared(FORK, C1).write_file(&s.base).unwrap();
+    let rows = [
+        row(&tree, REPO, C1, &[(&here, Linked::Here)]),
+        row(&tree, FORK, C1, &[(&other, Linked::Here)]),
+    ];
+    table::write(&s.base(), &rows).unwrap();
+    let table = on(&s.base());
+    assert_eq!(table.verified_for_test(), 0);
+    let def = Label::Places(vec![place("a.go", 5..9)]);
+    for (repo, verified) in [(REPO, 1), (REPO, 1), (FORK, 2), (REPO, 2), (FORK, 2)] {
+        assert_eq!(label(&table, &tree, repo, C1), def);
+        assert_eq!(table.verified_for_test(), verified, "{repo}");
+    }
+    // Written again: the same bytes in another file.
+    prepared(REPO, C1).write_file(&s.base).unwrap();
+    for _ in 0..2 {
+        assert_eq!(label(&table, &tree, REPO, C1), def);
+        assert_eq!(table.verified_for_test(), 3);
+    }
+    // Another file of the same size, with the same times.
+    let path = s.base.join(file_name(&here.name));
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    let aside = s.base.join("aside");
+    fs::write(&aside, &bytes).unwrap();
+    let file = fs::File::options().write(true).open(&aside).unwrap();
+    file.set_modified(modified).unwrap();
+    fs::rename(&aside, &path).unwrap();
+    let (found, event) = table.commit(View::new(REPO, C1, &tree.listing));
+    assert!(found.is_none() && event.is_some() && !table.is_on());
+}
+
+/// Set in the child of the test below.
+const CHILD_FILES: &str = "LANTERNFISH_TEST_SCIP_TABLE_FILES";
+
+/// With no file descriptor left there is no label and an event, and with one
+/// there is a label again.
+#[test]
+fn too_many_open_files_is_no_label_now_and_leaves_the_table_on() {
+    if std::env::var_os(CHILD_FILES).is_none() {
+        let name = "too_many_open_files_is_no_label_now_and_leaves_the_table_on";
+        let out = Command::new("sh")
+            .args(["-c", "ulimit -n 64 && exec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", name])
+            .env(CHILD_FILES, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        return;
+    }
+    let tree = tree();
+    let s = Segments::new();
+    let here = prepared(REPO, C1).write_file(&s.base).unwrap();
+    let rows = [row(&tree, REPO, C1, &[(&here, Linked::Here)])];
+    table::write(&s.base(), &rows).unwrap();
+    let table = on(&s.base());
+    let view = View::new(REPO, C1, &tree.listing);
+    let def = Label::Places(vec![place("a.go", 5..9)]);
+    // Before the file was verified, and after.
+    for _ in 0..2 {
+        let mut held = Vec::new();
+        while let Ok(f) = fs::File::open("/dev/null") {
+            held.push(f);
+        }
+        for _ in 0..2 {
+            let (found, event) = table.commit(view);
+            let event = event.unwrap().for_log();
+            assert!(found.is_none() && table.is_on());
+            assert_eq!(event.kind, LogKind::Passing, "{}", event.text);
+            assert_eq!(event.file, Some(file_name(&here.name)));
+        }
+        drop(held);
+        assert_eq!(label(&table, &tree, REPO, C1), def);
+    }
 }
 
 #[test]
@@ -493,17 +618,195 @@ fn a_bad_record_is_no_label_and_an_event() {
     table::write(&s.base(), &rows).unwrap();
     let table = on(&s.base());
     let view = View::new(REPO, C1, &tree.listing);
-    let commit = table.commit(view).found.unwrap();
-    let bad = table::lookup(&commit, view, "a.go", 5..9);
-    // As a range without a label.
-    assert_eq!(bad.found, Label::None);
-    let event = bad.event.unwrap();
-    let Event::Record { name, .. } = event.for_log() else {
-        panic!("{:?}", event.for_log());
-    };
-    assert_eq!(*name, file_name(&here.name));
+    let commit = table.commit(view).0.unwrap();
+    let (bad, event) = table::lookup(&commit, view, "a.go", 5..9);
+    // As a range without a label, to the last letter.
+    let (none, no_event) = table::lookup(&commit, view, "gone.go", 5..9);
+    assert_eq!(bad, Label::None);
+    assert_eq!(format!("{bad:?}"), format!("{none:?}"));
+    assert!(no_event.is_none());
+    // Nor does what is for the operator show anything by itself.
+    let event = event.unwrap();
+    assert_eq!(format!("{event:?}"), "OperatorOnly(..)");
+    let event = event.for_log();
+    assert_eq!(format!("{event:?}"), "LogRecord { kind: Record, .. }");
+    assert_eq!(event.kind, LogKind::Record);
+    assert_eq!(event.file, Some(file_name(&here.name)));
+    assert!(table.is_on());
     // The other file's record is good, and the table stays on.
     assert_ne!(label(&table, &tree, REPO, C1), Label::None);
+}
+
+/// Two files of a commit label a range the same, and the one that goes bad
+/// while the two labels are compared is the one that is named.
+#[test]
+fn an_event_names_the_file_that_failed() {
+    let tree = Tree::new(&[
+        ("a.go", b"func Open() {}\n"),
+        ("use.go", b"x.Open()\n"),
+        ("z.go", b"z\n"),
+    ]);
+    let less = index(&[
+        doc("a.go", UTF8, &[occ(&[0, 5, 9], SYM, DEF)]),
+        doc("use.go", UTF8, &[occ(&[0, 2, 6], SYM, 0)]),
+        // Bound, so that the file is another.
+        define_nothing("z.go"),
+    ]);
+    let more = index(&[
+        doc("a.go", UTF8, &[occ(&[0, 5, 9], SYM, DEF)]),
+        doc("use.go", UTF8, &[occ(&[0, 2, 6], SYM, 0)]),
+    ]);
+    let s = Segments::new();
+    let written = [&less, &more].map(|bytes| {
+        let p = prepared_from(&tree, REPO, C1, &[("x.scip", "", bytes)]);
+        p.write_file(&s.base).unwrap()
+    });
+    let files = [(&written[0], Linked::Here), (&written[1], Linked::Here)];
+    table::write(&s.base(), &[row(&tree, REPO, C1, &files)]).unwrap();
+    let view = View::new(REPO, C1, &tree.listing);
+    for w in &written {
+        let name = file_name(&w.name);
+        let path = s.base.join(&name);
+        let good = fs::read(&path).unwrap();
+        let table = on(&s.base());
+        let commit = table.commit(view).0.unwrap();
+        let (found, _) = table::lookup(&commit, view, "use.go", 2..6);
+        assert_eq!(found, Label::Places(vec![place("a.go", 5..9)]));
+        // The first byte of the first path, `a.go`, in place: the record of
+        // `use.go` and the place lists are still good, and it is found by the
+        // binary search after that path.
+        let mut bad = good.clone();
+        let paths = u64::from_le_bytes(good[88..96].try_into().unwrap()) as usize;
+        bad[paths] = 0xff;
+        fs::write(&path, &bad).unwrap();
+        let (found, event) = table::lookup(&commit, view, "use.go", 2..6);
+        assert_eq!(found, Label::None);
+        assert_eq!(event.unwrap().for_log().file, Some(name));
+        fs::write(&path, &good).unwrap();
+    }
+}
+
+/// Two indexes of one commit label a range of `big.go` differently, so there
+/// is no label. The record of the first is over the cap: neither the file of
+/// both nor a table of a file for each may give the second's.
+#[test]
+fn a_record_over_the_cap_in_one_file_silences_the_path_in_all() {
+    const ROWS: usize = MAX_RECORD_BYTES / 13;
+    let content = "x ".repeat(ROWS);
+    let tree = Tree::new(&[
+        ("big.go", content.as_bytes()),
+        ("def.go", b"x\n"),
+        ("use.go", b"x\n"),
+    ]);
+    let (own, other) = ("s . . . own.", "s . . . other.");
+    let all: Vec<_> = (0..ROWS as u64)
+        .map(|i| occ(&[0, i * 2, i * 2 + 1], own, u64::from(i == 0)))
+        .collect();
+    let big = index(&[
+        doc("big.go", UTF8, &all),
+        doc("use.go", UTF8, &[occ(&[0, 0, 1], own, 0)]),
+    ]);
+    let small = index(&[
+        doc("big.go", UTF8, &[occ(&[0, 0, 1], other, 0)]),
+        doc("def.go", UTF8, &[occ(&[0, 0, 1], other, DEF)]),
+    ]);
+    let mut limits = Limits::default();
+    limits.reader.doc_occurrences = ROWS;
+    let prepare = |indexes: &[(&str, &str, &[u8])]| {
+        let (_d, s) = store();
+        file_indexes(&s, REPO, C1, indexes);
+        let mut preparer = Preparer::with_limits(limits);
+        match tree.prepare_with(&mut preparer, &s, REPO, C1).0 {
+            Outcome::Prepared(p) => p,
+            other => panic!("{other:?}"),
+        }
+    };
+    let (first, second) = (("1.scip", "", &big[..]), ("2.scip", "", &small[..]));
+    let memory = prepare(&[first, second]);
+    let s = Segments::new();
+    let both = memory.write_file(&s.overlay).unwrap();
+    let path = s.overlay.join(file_name(&both.name));
+    let file = PreparedFile::open_for_test(&path, &both.name).unwrap();
+    let written = [first, second].map(|i| prepare(&[i]).write_file(&s.base).unwrap());
+    let dropped = [&both, &written[0], &written[1]].map(|w| w.not_stored);
+    assert_eq!(dropped, [1, 1, 0]);
+    let files = [(&written[0], Linked::Here), (&written[1], Linked::Here)];
+    table::write(&s.base(), &[row(&tree, REPO, C1, &files)]).unwrap();
+    let table = on(&s.base());
+    let view = View::new(REPO, C1, &tree.listing);
+    let commit = table.commit(view).0.unwrap();
+    let in_big = Label::Places(vec![place("big.go", 0..1)]);
+    let in_def = Label::Places(vec![place("def.go", 0..1)]);
+    // The last is what the cap costs: the two on disk say less, and the same.
+    for (path, range, in_memory, on_disk) in [
+        ("big.go", 0..1, &Label::None, &Label::None),
+        ("use.go", 0..1, &in_big, &in_big),
+        ("def.go", 0..1, &in_def, &in_def),
+        ("big.go", 2..3, &in_big, &Label::None),
+    ] {
+        let from_file = lookup_in_for_test(&file, view, path, range.clone()).unwrap();
+        let (from_table, event) = table::lookup(&commit, view, path, range.clone());
+        assert!(event.is_none());
+        assert_eq!(&lookup(&memory, view, path, range.clone()), in_memory);
+        assert_eq!(&from_file, on_disk, "{path} {range:?}");
+        assert_eq!(&from_table, on_disk, "{path} {range:?}");
+    }
+}
+
+/// No limit is shared: three hundred commits with as much for the operator as
+/// the store allows, which were over the size of one table together, and three
+/// hundred others. Two that are over a limit of one row are left out alone.
+#[test]
+fn no_commit_takes_the_room_of_another() {
+    let tree = tree();
+    let s = Segments::new();
+    let root = |n: usize| format!("{n:04}{}", "r".repeat(4092));
+    let roots: Vec<String> = (0..65).map(root).collect();
+    let made_of = |n: usize| {
+        let indexes = roots[..n].iter().map(|r| ([n as u8; 32], &r[..]));
+        Produced::new([7; 32], indexes)
+    };
+    let commits: Vec<String> = (0..602).map(|n| format!("{n:040x}")).collect();
+    let mut rows = Vec::new();
+    for (n, commit) in commits.iter().enumerate() {
+        let written = prepared(REPO, commit).write_file(&s.base).unwrap();
+        let (files, indexes) = match n {
+            0..300 => (1, 64),
+            300..600 => (1, 1),
+            600 => (1, 65),
+            _ => (MAX_ROW_FILES + 1, 1),
+        };
+        let files = (0..files).map(|f| {
+            let mut w = written.clone();
+            w.name[0] ^= f as u8;
+            TableFile::new(&w, Linked::Here)
+        });
+        let view = View::new(REPO, commit, &tree.listing);
+        rows.push(Row::new(view, files.collect(), made_of(indexes)));
+    }
+    let left_out = table::write(&s.base(), &rows).unwrap().unwrap();
+    assert_eq!(format!("{left_out:?}"), "OperatorOnly(..)");
+    let left_out = left_out.for_log();
+    assert_eq!(left_out.kind, LogKind::LeftOut);
+    let lines: Vec<&str> = left_out.text.lines().collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for (line, commit) in lines.iter().zip(&commits[600..]) {
+        assert!(line.contains(REPO) && line.contains(commit), "{line}");
+    }
+    // As the module's comment counts it.
+    let len = fs::metadata(s.base.join(TABLE_FILE)).unwrap().len();
+    assert_eq!(len, 128 + 300 * (40 + 48 + 36 + 64 * 64) + 300 * 188);
+    assert!(len <= 128 + 600 * 7244);
+
+    let table = on(&s.base());
+    let def = Label::Places(vec![place("a.go", 5..9)]);
+    for (n, commit) in commits.iter().enumerate() {
+        let want = if n < 600 { &def } else { &Label::None };
+        assert_eq!(&label(&table, &tree, REPO, commit), want, "{n}");
+    }
+    assert!(table.is_on());
+    // With none left out there is nothing to tell.
+    assert!(table::write(&s.base(), &rows[..600]).unwrap().is_none());
 }
 
 // ------------------------------------------------------------------- bytes
@@ -563,10 +866,7 @@ fn sample(s: &Segments, turn: bool, produced: &dyn Fn(&str) -> Produced) -> Vec<
 }
 
 fn made_from(repo: &str) -> Produced {
-    Produced {
-        manifest: [repo.len() as u8; 32],
-        indexes: vec![([2; 32], "web".into()), ([1; 32], String::new())],
-    }
+    Produced::new([repo.len() as u8; 32], [([2; 32], "web"), ([1; 32], "")])
 }
 
 /// What is compared is every byte before the operator section: the header, the
@@ -583,19 +883,13 @@ fn table_bytes_do_not_depend_on_order_or_hidden_names() {
     // In another directory too.
     assert_eq!(sample(&Segments::new(), false, &made_from), one);
     // And the same indexes in another order.
-    let turned = |repo: &str| {
-        let mut p = made_from(repo);
-        p.indexes.reverse();
-        p
-    };
+    let turned =
+        |repo: &str| Produced::new([repo.len() as u8; 32], [([1; 32], ""), ([2; 32], "web")]);
     assert_eq!(sample(&s, false, &turned), one);
 
     let lookup_section = |b: &[u8]| b[..operator_at(b)].to_vec();
     assert_eq!(operator_at(&one), HEADER + 2 * ROW + 3 * FILE);
-    let secret = |_: &str| Produced {
-        manifest: [9; 32],
-        indexes: vec![([8; 32], "secret/project".into()); 5],
-    };
+    let secret = |_: &str| Produced::new([9; 32], [([8; 32], "secret/project"); 5]);
     for (what, other) in [
         ("other hashes and roots", sample(&s, false, &secret)),
         ("another order too", sample(&s, true, &secret)),
@@ -608,12 +902,28 @@ fn table_bytes_do_not_depend_on_order_or_hidden_names() {
     sample(&s, false, &made_from);
     let back = table::produced(&s.base()).unwrap();
     assert_eq!(format!("{back:?}"), "OperatorOnly(..)");
-    let mut want = [made_from(REPO), made_from(FORK)];
-    want.iter_mut().for_each(|p| p.indexes.sort());
-    let mut back = back.for_log().clone();
-    back.sort_by_key(|p| p.manifest);
-    want.sort_by_key(|p| p.manifest);
-    assert_eq!(back, want);
+    let hex = |b: [u8; 32]| blake3::Hash::from_bytes(b).to_hex().to_string();
+    let line = |repo: &str| {
+        let index = |sha: u8, root| {
+            let (sha, root) = (hex([sha; 32]), hex(root_hash(root)));
+            format!(" index {sha} root {root}")
+        };
+        let manifest = hex([repo.len() as u8; 32]);
+        format!("manifest {manifest}{}{}", index(1, ""), index(2, "web"))
+    };
+    let back = back.for_log();
+    assert_eq!(back.kind, LogKind::Produced);
+    let mut lines: Vec<&str> = back.text.lines().collect();
+    lines.sort_unstable();
+    let mut want = [line(REPO), line(FORK)];
+    want.sort_unstable();
+    assert_eq!(lines, want);
+    // A root is as long as any other, and not there as text.
+    let long = "secret/".repeat(500);
+    let with = |root: &str| sample(&s, false, &|_| Produced::new([9; 32], [([8; 32], root)]));
+    let (long, short) = (with(&long), with(""));
+    assert_eq!(long.len(), short.len());
+    assert!(!String::from_utf8_lossy(&long).contains("secret"));
 
     // No repository, commit, path or symbol is there as text.
     let text = String::from_utf8_lossy(&one).into_owned();
@@ -624,12 +934,12 @@ fn table_bytes_do_not_depend_on_order_or_hidden_names() {
 
 /// Why the base's table is off when it is `b`, and the most heap that finding
 /// it took.
-fn off_as(s: &Segments, b: &[u8]) -> (OffReason, usize) {
+fn off_as(s: &Segments, b: &[u8]) -> (LogRecord, usize) {
     fs::write(s.base.join(TABLE_FILE), b).unwrap();
     let segment = s.base();
     let (opened, heap) = peak(|| Table::open(&segment));
     match opened {
-        Opened::Off(why) => (why.for_log().clone(), heap),
+        Opened::Off(why) => (why.for_log(), heap),
         Opened::On(_) => panic!("a hostile table serves"),
     }
 }
@@ -640,14 +950,14 @@ fn a_table_cut_at_any_byte_or_with_any_byte_flipped_is_off() {
     let good = sample(&s, false, &made_from);
     for len in 0..good.len() {
         let (why, _) = off_as(&s, &good[..len]);
-        assert!(matches!(why, OffReason::Table(_)), "{len}: {why:?}");
+        assert_eq!(why.kind, LogKind::Table, "{len}: {}", why.text);
     }
     for at in 0..good.len() {
         for bit in [1, 0x80] {
             let mut b = good.clone();
             b[at] ^= bit;
             let (why, _) = off_as(&s, &b);
-            assert!(matches!(why, OffReason::Table(_)), "{at}: {why:?}");
+            assert_eq!(why.kind, LogKind::Table, "{at}: {}", why.text);
         }
     }
     off_as(&s, &[&good[..], b"x"].concat());
@@ -681,8 +991,8 @@ fn a_hostile_table_with_a_right_checksum_is_off() {
     let end = operator_at(body) as u64;
     let harms: Vec<(&str, &str, Harm)> = vec![
         ("magic", "magic", set(0, 7)),
-        ("format", "format", set(AT_FORMAT, 2)),
-        ("prepared format", "format", set(AT_PREPARED_FORMAT, 1)),
+        ("format", "format", set(AT_FORMAT, 1)),
+        ("prepared format", "format", set(AT_PREPARED_FORMAT, 2)),
         ("scheme", "scheme", set(AT_SCHEME, 7)),
         ("segment", "bound to another segment", set(AT_SEGMENT, 7)),
         ("rows", "too many", set(AT_ROWS, u32::MAX)),
@@ -700,12 +1010,12 @@ fn a_hostile_table_with_a_right_checksum_is_off() {
         (
             "files over the cap",
             "too many",
-            set(AT_FILES, MAX_FILES as u32 + 1),
+            set(AT_FILES, (MAX_ROWS * MAX_ROW_FILES) as u32 + 1),
         ),
         (
             "files at the cap",
             "cut short",
-            set(AT_FILES, MAX_FILES as u32),
+            set(AT_FILES, (MAX_ROWS * MAX_ROW_FILES) as u32),
         ),
         ("one row less", "bounds", set(AT_ROWS, 1)),
         ("no rows", "bounds", set(AT_ROWS, 0)),
@@ -767,10 +1077,8 @@ fn a_hostile_table_with_a_right_checksum_is_off() {
         let mut b = body.to_vec();
         harm(&mut b);
         let (got, heap) = off_as(&s, &summed(&b));
-        let OffReason::Table(got) = got else {
-            panic!("{what}: {got:?}");
-        };
-        assert!(got.contains(why), "{what}: {got}");
+        assert_eq!(got.kind, LogKind::Table, "{what}: {}", got.text);
+        assert!(got.text.contains(why), "{what}: {}", got.text);
         // No count that the file gives is what is allocated.
         assert!(heap < 64 << 10, "{what}: {heap}");
     }
@@ -781,13 +1089,12 @@ fn a_hostile_table_with_a_right_checksum_is_off() {
     put(&mut b, AT_FILES, &4u32.to_le_bytes());
     put(&mut b, AT_OPERATOR, &((at + FILE) as u64).to_le_bytes());
     let (why, _) = off_as(&s, &summed(&b));
-    assert_eq!(why, OffReason::Table("files of no row".into()));
+    is_table(&why, "files of no row");
     // A name or a size that is not a file's.
     for at in [0, 32] {
         let mut b = body.to_vec();
         b[file(0) + at] ^= 1;
-        let (why, _) = off_as(&s, &summed(&b));
-        assert!(!matches!(why, OffReason::NoTable | OffReason::Segment(_)));
+        assert_eq!(off_as(&s, &summed(&b)).0.kind, LogKind::File);
     }
 
     // The operator section is not decoded for a lookup, so nothing in it is a
@@ -812,18 +1119,21 @@ fn a_hostile_table_with_a_right_checksum_is_off() {
         assert!(read.is_err() && heap < 64 << 10, "{heap}");
     }
 
-    // Over the size, by its length alone.
+    // More for the operator than two rows can have, by its length alone.
     let path = s.base.join(TABLE_FILE);
-    let f = fs::File::create(&path).unwrap();
-    f.set_len(MAX_TABLE_BYTES + 1).unwrap();
-    assert_eq!(off(&s.base()), OffReason::Table("too large".into()));
+    fs::write(&path, body).unwrap();
+    let f = fs::File::options().write(true).open(&path).unwrap();
+    f.set_len((at + 2 * (36 + 64 * 64) + 32) as u64).unwrap();
+    is_table(&off(&s.base()), "checksum");
+    f.set_len((at + 2 * (36 + 64 * 64) + 33) as u64).unwrap();
+    is_table(&off(&s.base()), "bounds");
     // No regular file.
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
-    assert!(matches!(off(&s.base()), OffReason::Table(_)));
+    is_table(&off(&s.base()), "no regular file");
     fs::remove_dir(&path).unwrap();
     std::os::unix::fs::symlink(s.overlay.join("overlay.json"), &path).unwrap();
-    assert!(matches!(off(&s.base()), OffReason::Table(_)));
+    is_table(&off(&s.base()), "");
 }
 
 #[test]
@@ -832,7 +1142,7 @@ fn a_table_of_another_scheme_is_off_and_no_error() {
     let good = sample(&s, false, &made_from);
     let mut b = good[..good.len() - 32].to_vec();
     put(&mut b, AT_SCHEME, &[3; 32]);
-    assert_eq!(off_as(&s, &summed(&b)).0, OffReason::Table("scheme".into()));
+    is_table(&off_as(&s, &summed(&b)).0, "scheme");
     // `Opened` has no error for a caller to pass on.
     let _: fn(&Segment) -> Opened = Table::open;
 }
@@ -859,34 +1169,34 @@ fn a_table_is_bound_to_its_segment_and_not_to_nav() {
     on(&s.base());
     on(&s.overlay());
 
-    let elsewhere = OffReason::Table("bound to another segment".into());
+    let elsewhere = |s: &Segment| is_table(&off(s), "bound to another segment");
     // The base's in the overlay, and the other way round.
     let of_overlay = fs::read(s.overlay.join(TABLE_FILE)).unwrap();
     let of_base = fs::read(s.base.join(TABLE_FILE)).unwrap();
     fs::write(s.overlay.join(TABLE_FILE), &of_base).unwrap();
     fs::write(s.base.join(TABLE_FILE), &of_overlay).unwrap();
-    assert_eq!(off(&s.base()), elsewhere);
-    assert_eq!(off(&s.overlay()), elsewhere);
+    elsewhere(&s.base());
+    elsewhere(&s.overlay());
     fs::write(s.overlay.join(TABLE_FILE), &of_overlay).unwrap();
     fs::write(s.base.join(TABLE_FILE), &of_base).unwrap();
     on(&s.overlay());
     // Another overlay; another base under the same one.
     fs::write(s.overlay.join("overlay.json"), b"{ }").unwrap();
-    assert_eq!(off(&s.overlay()), elsewhere);
+    elsewhere(&s.overlay());
     fs::write(s.overlay.join("overlay.json"), b"{}").unwrap();
     on(&s.overlay());
     fs::write(s.base.join("lanternfish.idx"), &index_files()[1]).unwrap();
-    assert_eq!(off(&s.overlay()), elsewhere);
-    assert_eq!(off(&s.base()), elsewhere);
+    elsewhere(&s.overlay());
+    elsewhere(&s.base());
     // An overlay with documents binds its own index.
     let with_docs = Segment::overlay(&s.overlay, &s.base, true);
-    assert!(matches!(off(&with_docs), OffReason::Segment(_)));
+    assert_eq!(off(&with_docs).kind, LogKind::Segment);
     fs::write(s.overlay.join("lanternfish.idx"), &index_files()[0]).unwrap();
     table::write(&with_docs, &rows).unwrap();
     on(&with_docs);
-    assert_eq!(off(&s.overlay()), elsewhere);
+    elsewhere(&s.overlay());
     fs::write(s.overlay.join("lanternfish.idx"), &index_files()[1]).unwrap();
-    assert_eq!(off(&with_docs), elsewhere);
+    elsewhere(&with_docs);
 }
 
 #[test]
@@ -906,41 +1216,21 @@ fn rows_that_no_table_can_have_are_not_written() {
     };
     let view = View::new(REPO, C1, &tree.listing);
     let of = |files| Row::new(view, files, Produced::default());
-    let commits = |n: usize, files: usize| -> Vec<Row> {
-        (0..n)
-            .map(|n| {
-                let commit = format!("{n:040x}");
-                let view = View::new(REPO, &commit, &tree.listing);
-                Row::new(view, some(files), Produced::default())
-            })
-            .collect()
-    };
-    let long = Produced {
-        indexes: vec![([0; 32], "r".repeat(1 << 20))],
-        ..Produced::default()
-    };
     for (what, rows) in [
         ("a commit twice", vec![of(some(1)), of(some(1))]),
         ("no files", vec![of(Vec::new())]),
-        ("too many files of a row", vec![of(some(MAX_ROW_FILES + 1))]),
         ("a file twice", vec![of([some(1), some(1)].concat())]),
         (
             "the base of a base",
             vec![of(vec![TableFile::new(&here, Linked::Base)])],
         ),
-        ("too many rows", commits(MAX_ROWS + 1, 1)),
-        (
-            "too many files",
-            commits(MAX_FILES / MAX_ROW_FILES + 1, MAX_ROW_FILES),
-        ),
-        ("a long root", vec![Row::new(view, some(1), long)]),
     ] {
         let got = table::write(&s.base(), &rows);
         assert!(matches!(got, Err(WriteError::Rows(_))), "{what}: {got:?}");
         assert!(!s.base.join(TABLE_FILE).exists(), "{what}");
     }
     table::write(&s.base(), &[of(some(MAX_ROW_FILES))]).unwrap();
-    assert!(matches!(off(&s.base()), OffReason::File { .. }));
+    assert_eq!(off(&s.base()).kind, LogKind::File);
 }
 
 // -------------------------------------------------------------------- kill
@@ -965,7 +1255,7 @@ fn a_kill_before_the_rename_leaves_no_table_under_the_final_name() {
         table::write(&Segment::base(Path::new(&dir)), &[]).unwrap();
         return;
     }
-    let there = |s: &Segments| [TABLE_FILE, TABLE_TMP_FILE].map(|f| s.base.join(f).exists());
+    let there = |s: &Segments| (s.base.join(TABLE_FILE).exists(), temporary(&s.base).len());
     let s = Segments::new();
     let out = child(&s.base, &[(TEST_COUNT_FAULTS_ENV, "1")]);
     assert!(out.status.success(), "{out:?}");
@@ -974,23 +1264,23 @@ fn a_kill_before_the_rename_leaves_no_table_under_the_final_name() {
     assert_eq!(
         points,
         [
-            "IOFAULT 0 write_synced",
+            "IOFAULT 0 scip_table_write",
             "FAULT 0 scip_table_tmp_written",
             "IOFAULT 1 scip_table_rename",
             "IOFAULT 2 fsync",
         ]
     );
-    assert_eq!(there(&s), [true, false]);
+    assert_eq!(there(&s), (true, 0));
     on(&s.base());
 
     let s = Segments::new();
     let out = child(&s.base, &[(TEST_CRASH_AT_ENV, "0")]);
     assert_eq!(out.status.signal(), Some(9), "{out:?}");
-    assert_eq!(there(&s), [false, true]);
-    assert_eq!(off(&s.base()), OffReason::NoTable);
-    // What it left is in nobody's way.
+    assert_eq!(there(&s), (false, 1));
+    assert_eq!(off(&s.base()).kind, LogKind::NoTable);
+    // What it left is in nobody's way, and is garbage.
     table::write(&s.base(), &[]).unwrap();
-    assert_eq!(there(&s), [true, false]);
+    assert_eq!(there(&s), (true, 1));
     on(&s.base());
 
     // A full disk, while the temporary file is written and after: nothing
@@ -999,7 +1289,7 @@ fn a_kill_before_the_rename_leaves_no_table_under_the_final_name() {
         let s = Segments::new();
         let out = child(&s.base, &[(TEST_ENOSPC_AT_ENV, at)]);
         assert!(!out.status.success(), "{out:?}");
-        assert_eq!(there(&s), [false, false], "{at}");
+        assert_eq!(there(&s), (false, 0), "{at}");
     }
 }
 
@@ -1043,7 +1333,8 @@ fn plant(segment: &Segment, dir: &Path) -> ([String; 2], [String; 2]) {
     let written = prepared(REPO, C1).write_file(dir).unwrap();
     let rows = [row(&tree(), REPO, C1, &[(&written, Linked::Here)])];
     table::write(segment, &rows).unwrap();
-    let left = [TABLE_TMP_FILE.to_string(), format!("{TMP_PREFIX}1-0.tmp")];
+    let left =
+        ["scip.lfscip", "lfprep"].map(|to| format!(".lanternfish-tmp-{to}-0123456789abcdef"));
     for f in &left {
         fs::write(dir.join(f), b"left").unwrap();
     }
@@ -1129,4 +1420,184 @@ fn strip_takes_a_table_and_its_files_from_dead_segments_only() {
     assert_eq!(there(&dead, &left), [false; 2]);
     // Only files of the names it knows.
     assert!(dead.join("notes").exists() && dead.join("lanternfish.idx").exists());
+}
+
+/// Entries of the index directory that are not ours: directories and links
+/// that have our names, and files whose names are nearly ours. What each file
+/// or directory holds is looked at after.
+struct NotOurs {
+    dir: PathBuf,
+    names: Vec<String>,
+    /// What the links are to.
+    target: PathBuf,
+}
+
+impl NotOurs {
+    fn plant(dir: &Path, aside: &Path) -> NotOurs {
+        let hex = "ab".repeat(32);
+        let digits = "fedcba9876543210";
+        let target = aside.join("target");
+        fs::write(&target, b"theirs").unwrap();
+        let mut names = Vec::new();
+        let mut take = |name: String| {
+            names.push(name.clone());
+            dir.join(name)
+        };
+        for name in [
+            ".prepared-x".to_string(),
+            format!("{}.lfprep", "cd".repeat(32)),
+            format!(".lanternfish-tmp-lfprep-{digits}"),
+        ] {
+            let path = take(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("inside"), b"theirs").unwrap();
+        }
+        for name in [
+            format!("{}.lfprep", "ef".repeat(32)),
+            format!(".lanternfish-tmp-scip.lfscip-{digits}"),
+        ] {
+            std::os::unix::fs::symlink(&target, take(name)).unwrap();
+        }
+        for name in [
+            "notes.lfprep".to_string(),
+            format!("{}.lfprep", &hex[1..]),
+            format!("{}.lfprep", hex.to_uppercase()),
+            format!("{hex}.lfprep.bak"),
+            "scip.lfscip.tmp".to_string(),
+            ".prepared-1-0.tmp".to_string(),
+            format!(".lanternfish-tmp-lfprep-{}", &digits[1..]),
+            format!(".lanternfish-tmp-other-{digits}"),
+        ] {
+            fs::write(take(name), b"theirs").unwrap();
+        }
+        let dir = dir.to_path_buf();
+        NotOurs { dir, names, target }
+    }
+
+    #[track_caller]
+    fn all_there(&self) {
+        for name in &self.names {
+            let path = self.dir.join(name);
+            let about = fs::symlink_metadata(&path);
+            let about = about.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let file = if about.is_dir() {
+                path.join("inside")
+            } else {
+                path
+            };
+            assert_eq!(fs::read(file).unwrap(), b"theirs", "{name}");
+        }
+        assert_eq!(fs::read(&self.target).unwrap(), b"theirs");
+    }
+}
+
+/// By `index`, `update`, `compact` and `strip`, all of which go on.
+#[test]
+fn cleanup_takes_only_regular_files_of_the_exact_names() {
+    let mut g = Generations::new();
+    let dir = g.dir.clone();
+    let aside = tempfile::tempdir().unwrap();
+    g.engine.index(&g.steps[0], &dir).unwrap();
+    let (live, left) = plant(&Segment::base(&dir), &dir);
+    let theirs = NotOurs::plant(&dir, aside.path());
+    // A first build over what a killed one left.
+    fs::remove_file(dir.join(CURRENT_FILE)).unwrap();
+    g.engine.index(&g.steps[0], &dir).unwrap();
+    theirs.all_there();
+    assert_eq!([there(&dir, &live), there(&dir, &left)], [[false; 2]; 2]);
+
+    plant(&Segment::base(&dir), &dir);
+    nav::strip(&dir).unwrap();
+    theirs.all_there();
+    assert_eq!(there(&dir, &live), [true; 2]);
+    assert_eq!(there(&dir, &left), [false; 2]);
+
+    plant(&Segment::base(&dir), &dir);
+    g.engine.update(&g.steps[1], &dir).unwrap();
+    theirs.all_there();
+    assert_eq!(there(&dir, &live), [true; 2]);
+    assert_eq!(there(&dir, &left), [false; 2]);
+
+    // The base leaves the index directory.
+    plant(&Segment::base(&dir), &dir);
+    g.engine.compact(&g.steps[1], &dir).unwrap();
+    theirs.all_there();
+    assert_eq!([there(&dir, &live), there(&dir, &left)], [[false; 2]; 2]);
+    for name in live.iter().chain(&left) {
+        fs::write(dir.join(name), b"old").unwrap();
+    }
+    nav::strip(&dir).unwrap();
+    theirs.all_there();
+    assert_eq!([there(&dir, &live), there(&dir, &left)], [[false; 2]; 2]);
+
+    // Nor is a directory with the table's own name taken.
+    fs::create_dir(dir.join(TABLE_FILE)).unwrap();
+    g.engine.update(&g.steps[2], &dir).unwrap();
+    nav::strip(&dir).unwrap();
+    assert!(dir.join(TABLE_FILE).is_dir());
+}
+
+/// Once the base has left the index directory, a prepared file there goes
+/// unless a table of a live segment names it.
+#[test]
+fn a_prepared_file_that_a_live_table_names_is_not_collected() {
+    let mut g = Generations::new();
+    let dir = g.dir.clone();
+    g.engine.index(&g.steps[0], &dir).unwrap();
+    g.engine.compact(&g.steps[0], &dir).unwrap();
+    let (base, _) = g.segments();
+    let segment = Segment::base(&base);
+    let named = prepared(REPO, C1).write_file(&base).unwrap();
+    let rows = [row(&tree(), REPO, C1, &[(&named, Linked::Here)])];
+    table::write(&segment, &rows).unwrap();
+    let names = [&named, &prepared(FORK, C1).write_file(&dir).unwrap()].map(|w| file_name(&w.name));
+    let put = || {
+        prepared(REPO, C1).write_file(&dir).unwrap();
+        prepared(FORK, C1).write_file(&dir).unwrap();
+        fs::write(dir.join(TABLE_FILE), b"old").unwrap();
+        assert_eq!(there(&dir, &names), [true; 2]);
+    };
+    let table = fs::read(base.join(TABLE_FILE)).unwrap();
+
+    put();
+    g.engine.update(&g.steps[1], &dir).unwrap();
+    assert_eq!(there(&dir, &names), [true, false], "update");
+    assert!(!dir.join(TABLE_FILE).exists());
+    put();
+    nav::strip(&dir).unwrap();
+    assert_eq!(there(&dir, &names), [true, false], "strip");
+    assert!(!dir.join(TABLE_FILE).exists());
+
+    // A live table that cannot be read may name any of them.
+    put();
+    fs::write(base.join(TABLE_FILE), b"bad").unwrap();
+    nav::strip(&dir).unwrap();
+    assert_eq!(there(&dir, &names), [true; 2]);
+    assert!(!dir.join(TABLE_FILE).exists());
+    fs::write(base.join(TABLE_FILE), &table).unwrap();
+
+    // With the live table gone nothing names either.
+    fs::remove_file(base.join(TABLE_FILE)).unwrap();
+    g.engine.update(&g.steps[2], &dir).unwrap();
+    assert_eq!(there(&dir, &names), [false; 2]);
+}
+
+#[test]
+fn the_help_of_strip_names_all_that_it_removes() {
+    let out = Command::new(env!("CARGO_BIN_EXE_lanternfish"))
+        .args(["nav", "strip", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let help = String::from_utf8_lossy(&out.stdout);
+    let removed = [
+        "nav.lfnav",
+        "nav.lfnav.tmp",
+        TABLE_FILE,
+        ".lfprep",
+        ".lanternfish-tmp-",
+    ];
+    for name in removed {
+        assert!(help.contains(name), "{name}: {help}");
+    }
 }

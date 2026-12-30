@@ -763,7 +763,8 @@ pub struct StripReport {
 /// `nav.lfnav.tmp` files anywhere. Never touches a live segment's
 /// `nav.lfnav` (§6.5: a published segment's nav state never changes).
 /// The SCIP table, its prepared files and what a killed writer left of
-/// either ([`table::files_in`]) are treated the same way.
+/// either ([`table::files_in`]) are treated the same way, but for prepared
+/// files in the index directory that a live segment's table names: they stay.
 /// Holds the writer lock, so no update or compaction is in flight, and
 /// skips segments a reader pins.
 pub fn strip(dir: &Path) -> Result<StripReport> {
@@ -815,7 +816,10 @@ pub fn strip(dir: &Path) -> Result<StripReport> {
             continue;
         }
         let mut files: Vec<PathBuf> = nav_file(NAV_FILE).into_iter().collect();
-        files.extend(table::files_in(&seg, false)?);
+        files.extend(match &rec {
+            Some(rec) if rel == BASE_IN_PLACE => table::unnamed_files_in(dir, rec)?,
+            _ => table::files_in(&seg, false)?,
+        });
         if files.is_empty() {
             continue;
         }

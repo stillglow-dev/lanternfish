@@ -1,10 +1,20 @@
 //! The prepared file: what [`Preparer::prepare`](super::Preparer::prepare)
 //! keeps for one commit, on disk, and a bounded reader of it.
 //!
-//! [`Prepared::write_file`] writes it, [`PreparedFile`] reads it, and
-//! [`lookup_in`] answers from it as [`lookup`](super::lookup) does from
-//! memory. The [`table`](super::table) names these files; nothing publishes or
+//! [`Prepared::write_file`] writes it and [`PreparedFile`] reads it. The
+//! [`table`](super::table) names these files, and a table that is open is the
+//! only way to one: nothing public opens a file or answers from it, so that a
+//! file which no table names any more says nothing. Nothing publishes or
 //! shares them yet.
+//!
+//! ```compile_fail,E0624
+//! use lanternfish_index::scip::prepared::PreparedFile;
+//! let file = PreparedFile::open(std::path::Path::new("f"), &[0; 32]);
+//! ```
+//!
+//! ```compile_fail,E0603
+//! use lanternfish_index::scip::prepared::lookup_in;
+//! ```
 //!
 //! **One file is one result of `prepare`**: one [`Prepared`], which is one
 //! commit of one repository in one listing, with all of the indexes that the
@@ -13,7 +23,7 @@
 //!
 //! ```text
 //! 0    magic       [u8; 8] = b"LNFSPRP1"
-//! 8    format      u32     = 2
+//! 8    format      u32     = 3
 //! 12   entries     u32     how many directory entries
 //! 16   scheme      [u8; 32]
 //! 48   binding     [u8; 32]
@@ -23,17 +33,18 @@
 //! 104  places_at   u64
 //! 112  lists_at    u64
 //! 120  lists       u32     how many place lists
-//! 124  zero        [u8; 4]
+//! 124  dropped     u32     how many dropped paths
 //! 128  records     back to back, up to places_at
 //!      places      12 bytes each, up to lists_at
 //!      lists       lists x 40 bytes
 //!      entries     entries x 92 bytes
-//!      paths       back to back, up to file_len
+//!      paths       back to back, up to file_len - 32 * dropped
+//!      dropped     dropped x path hash [u8; 32]
 //! ```
 //!
 //! All integers are little-endian, all paths UTF-8, and the lengths of
-//! records and paths are u32. The lists, the entries and the paths are the
-//! **directory**. The entries and the paths are strictly increasing by path.
+//! records and paths are u32. The lists, the entries, the paths and the
+//! dropped paths are the **directory**. The entries and the paths are strictly increasing by path.
 //! One entry:
 //!
 //! ```text
@@ -86,8 +97,8 @@
 //! # The name
 //!
 //! A file is named by a hash of its content: BLAKE3, in a domain of its own,
-//! over the header and the BLAKE3 of the lists, of the entries and of the
-//! paths. The lists and the entries hold the BLAKE3 of every list's places and
+//! over the header and the BLAKE3 of the lists, of the entries, of the paths
+//! and of the dropped paths. The lists and the entries hold the BLAKE3 of every list's places and
 //! of every record, so the name fixes every byte of the file. It is not the hash of the bytes in a row, so that opening a
 //! file can check its name by reading the directory only. One damaged
 //! record is found when it is read and costs its own path only; one damaged
@@ -121,6 +132,13 @@
 //! lost then, and [`Written::not_stored`] counts it. Its entry stays: places
 //! in it are places of other files' labels.
 //!
+//! The hash of its path is in the list of **dropped paths**, strictly
+//! increasing, which is exactly that of the entries without a record; opening
+//! a file checks that. A path that any file of a commit dropped has no label
+//! from any of them: another file cannot know what the lost record said, and
+//! it may have disagreed. Entries are of the commit's listing alone, so this
+//! list is too, and says nothing of a file that the listing withholds.
+//!
 //! # Reading
 //!
 //! A file is input like any other: a wrong size, offset, length, order or
@@ -133,17 +151,20 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufWriter, Write};
 use std::ops::Range;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use lanternfish_core::{BlobKey, HashAlgo};
 use lanternfish_nav::scip_store::MAX_ROOT_BYTES;
 
-use super::{BoundFile, Label, MAX_PLACES, Prepared, SCHEME, Said, Source, View, decide, told};
+use super::{BoundFile, MAX_PLACES, Prepared, SCHEME, Said, Source, View, told};
+#[cfg(any(test, feature = "test-seams"))]
+use super::{Label, decide};
 use crate::snapshot::fsync;
 use crate::update::{test_fault, test_io_fault};
 
@@ -154,15 +175,20 @@ pub const MAX_RECORD_BYTES: usize = 4 << 20;
 pub const MAX_FILE_BYTES: u64 = 1 << 30;
 /// Most bytes of a path: an index's root, a `/` and a document's path.
 pub const MAX_PATH_BYTES: usize = MAX_ROOT_BYTES + 1 + 4096;
-/// What the name of a file that is being written begins with. One that a
-/// crash left behind is garbage.
-pub const TMP_PREFIX: &str = ".prepared-";
+/// Most dropped paths of a file. More than a commit can have: the rows of
+/// each take over 5 MB of [`MAX_COMMIT_BYTES`](super::MAX_COMMIT_BYTES).
+pub const MAX_DROPPED: usize = 1024;
+/// What the name of a file that is being written begins with: see
+/// [`is_temp`].
+const TMP_PREFIX: &str = ".lanternfish-tmp-";
+/// How many hex digits it ends with.
+const TMP_DIGITS: usize = 16;
 
 /// What a prepared file begins with, and its name's extension. `LNFSSCP1` and
 /// `.lfscip` are those of the [`table`](super::table).
 const MAGIC: [u8; 8] = *b"LNFSPRP1";
 pub(super) const EXTENSION: &str = "lfprep";
-pub(super) const FORMAT: u32 = 2;
+pub(super) const FORMAT: u32 = 3;
 const HEADER_LEN: usize = 128;
 const ENTRY_LEN: usize = 92;
 /// A record's bytes besides its path and rows.
@@ -170,6 +196,7 @@ const RECORD_FIXED: usize = 4 + 1 + 32 + 32 + 4;
 const ROW_LEN: usize = 13;
 const LIST_LEN: usize = 40;
 const PLACE_LEN: usize = 12;
+const DROPPED_LEN: usize = 32;
 /// Bytes read at once while the directory is checked, of each of its
 /// parts.
 const BUFFER: usize = 64 << 10;
@@ -228,8 +255,15 @@ fn list_hash(places: &[u8]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-/// `directory` is the hashes of the lists, of the entries and of the paths.
-fn name_hash(header: &[u8], directory: &[blake3::Hash; 3]) -> [u8; 32] {
+/// What the list of dropped paths has for `path`.
+fn dropped_hash(path: &str) -> [u8; 32] {
+    let context = "lanternfish scip prepared dropped path v1";
+    hash_fields(context, &[path.as_bytes()])
+}
+
+/// `directory` is the hashes of the lists, of the entries, of the paths and of
+/// the dropped paths.
+fn name_hash(header: &[u8], directory: &[blake3::Hash; 4]) -> [u8; 32] {
     let mut h = blake3::Hasher::new_derive_key("lanternfish scip prepared file v1");
     h.update(header);
     for part in directory {
@@ -241,6 +275,26 @@ fn name_hash(header: &[u8], directory: &[blake3::Hash; 3]) -> [u8; 32] {
 /// The file name of the prepared file whose name-hash is `name`.
 pub fn file_name(name: &[u8; 32]) -> String {
     format!("{}.{EXTENSION}", blake3::Hash::from_bytes(*name).to_hex())
+}
+
+fn is_hex(s: &str, digits: usize) -> bool {
+    s.len() == digits && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `name` is one that [`file_name`] gives.
+pub(super) fn is_file_name(name: &str) -> bool {
+    let stem = name.strip_suffix(EXTENSION);
+    let stem = stem.and_then(|s| s.strip_suffix('.'));
+    stem.is_some_and(|s| is_hex(s, 64))
+}
+
+/// Whether `name` is one that [`temp_in`] gives a file on its way to
+/// `target`.
+pub(super) fn is_temp(name: &str, target: &str) -> bool {
+    let rest = name.strip_prefix(TMP_PREFIX);
+    let rest = rest.and_then(|s| s.strip_prefix(target));
+    let rest = rest.and_then(|s| s.strip_prefix('-'));
+    rest.is_some_and(|s| is_hex(s, TMP_DIGITS))
 }
 
 // ------------------------------------------------------ header, entry, list
@@ -255,9 +309,16 @@ struct Header {
     places_at: u64,
     lists_at: u64,
     lists: u32,
+    dropped: u32,
 }
 
 impl Header {
+    /// Where the dropped paths begin. `decode` has seen that it is within the
+    /// file.
+    fn dropped_at(&self) -> u64 {
+        self.file_len - u64::from(self.dropped) * DROPPED_LEN as u64
+    }
+
     fn encode(&self) -> [u8; HEADER_LEN] {
         let mut b = [0; HEADER_LEN];
         b[..8].copy_from_slice(&MAGIC);
@@ -271,6 +332,7 @@ impl Header {
         b[104..112].copy_from_slice(&self.places_at.to_le_bytes());
         b[112..120].copy_from_slice(&self.lists_at.to_le_bytes());
         b[120..124].copy_from_slice(&self.lists.to_le_bytes());
+        b[124..].copy_from_slice(&self.dropped.to_le_bytes());
         b
     }
 
@@ -293,6 +355,7 @@ impl Header {
             places_at: u64_at(b, 104),
             lists_at: u64_at(b, 112),
             lists: u32_at(b, 120),
+            dropped: u32_at(b, 124),
         };
         if h.scheme != scheme() {
             return Err("scheme");
@@ -306,8 +369,8 @@ impl Header {
             || h.lists_at < h.places_at
             || end(h.lists_at, h.lists, LIST_LEN) != Some(h.entries_at)
             || end(h.entries_at, h.entries, ENTRY_LEN) != Some(h.paths_at)
-            || h.paths_at > len
-            || b[124..] != [0; 4]
+            || h.dropped as usize > MAX_DROPPED
+            || end(h.paths_at, h.dropped, DROPPED_LEN).is_none_or(|e| e > len)
         {
             return Err("directory bounds");
         }
@@ -421,8 +484,8 @@ impl ListEntry {
 /// Why a prepared file was not written.
 #[derive(Debug, thiserror::Error)]
 pub enum WriteError {
-    /// It would be over [`MAX_FILE_BYTES`], or a path is over
-    /// [`MAX_PATH_BYTES`]. Seen before any file is made.
+    /// It would be over [`MAX_FILE_BYTES`] or have over [`MAX_DROPPED`]
+    /// dropped paths, or a path is over [`MAX_PATH_BYTES`]. Seen before any file is made.
     #[error("the prepared file would be too large")]
     TooLarge,
     /// No temporary file is left, unless it could not be removed. Under the
@@ -456,7 +519,18 @@ pub struct Written {
 }
 
 /// A temporary file, removed unless it was renamed.
-struct Temp(Option<PathBuf>);
+pub(super) struct Temp(Option<PathBuf>);
+
+impl Temp {
+    /// Give the file its name, `to`.
+    pub(super) fn rename(mut self, to: &Path) -> io::Result<()> {
+        if let Some(path) = &self.0 {
+            fs::rename(path, to)?;
+        }
+        self.0 = None;
+        Ok(())
+    }
+}
 
 impl Drop for Temp {
     fn drop(&mut self) {
@@ -466,15 +540,17 @@ impl Drop for Temp {
     }
 }
 
-/// A new file in `dir` under a name that nothing else has.
-fn temp_in(dir: &Path) -> io::Result<(File, Temp)> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+/// A new file in `dir` on its way to `target`, under a name that nothing else
+/// has: a fixed prefix, `target` and a random suffix of fixed length. One that
+/// a crash left behind is garbage, and [`is_temp`] knows it. A prepared file's
+/// `target` is its extension: its name is a hash of what is yet to be written.
+pub(super) fn temp_in(dir: &Path, target: &str) -> io::Result<(File, Temp)> {
     loop {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("{TMP_PREFIX}{}-{n}.tmp", std::process::id()));
+        // Its keys are random and differ at each call.
+        let n = RandomState::new().hash_one(std::process::id());
+        let path = dir.join(format!("{TMP_PREFIX}{target}-{n:0TMP_DIGITS$x}"));
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(f) => return Ok((f, Temp(Some(path)))),
-            // Left by a process that had this one's number.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
@@ -541,6 +617,17 @@ impl Prepared {
                 used[r.2 as usize] = true;
             }
         }
+        // Of the listing's files alone: `prepare` binds no other.
+        let mut dropped: Vec<[u8; 32]> = files
+            .keys()
+            .zip(&lens)
+            .filter(|(_, len)| **len == 0)
+            .map(|(path, _)| dropped_hash(path))
+            .collect();
+        dropped.sort_unstable();
+        if dropped.len() > MAX_DROPPED {
+            return Err(WriteError::TooLarge);
+        }
         // The number of each list among those, which keeps their order.
         let mut kept = Vec::new();
         let mut table = Vec::new();
@@ -576,17 +663,20 @@ impl Prepared {
             binding: binding(&self.repo, &self.commit, &self.listing),
             entries_at,
             paths_at,
-            file_len: paths_at + files.keys().map(|p| p.len() as u64).sum::<u64>(),
+            file_len: paths_at
+                + files.keys().map(|p| p.len() as u64).sum::<u64>()
+                + (dropped.len() * DROPPED_LEN) as u64,
             places_at,
             lists_at,
             lists: kept.len() as u32,
+            dropped: dropped.len() as u32,
         };
         if header.file_len > cap {
             return Err(WriteError::TooLarge);
         }
 
         test_io_fault("scip_prepared_create")?;
-        let (file, mut temp) = temp_in(dir)?;
+        let (file, temp) = temp_in(dir, EXTENSION)?;
         let mut out = BufWriter::new(file);
         let encoded = header.encode();
         out.write_all(&encoded)?;
@@ -618,24 +708,22 @@ impl Prepared {
         for at in kept {
             out.write_all(&lists.places[at])?;
         }
-        for part in [&table, &entries, &paths] {
+        let dropped = dropped.concat();
+        let directory = [&table, &entries, &paths, &dropped];
+        for part in directory {
             out.write_all(part)?;
         }
         let file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
         file.sync_all()?;
-        let directory = [&table, &entries, &paths].map(|part| blake3::hash(part));
-        let name = name_hash(&encoded, &directory);
+        let name = name_hash(&encoded, &directory.map(|part| blake3::hash(part)));
         test_fault("scip_prepared_tmp_written");
         test_io_fault("scip_prepared_rename")?;
-        if let Some(tmp) = &temp.0 {
-            fs::rename(tmp, dir.join(file_name(&name)))?;
-        }
-        temp.0 = None;
+        temp.rename(&dir.join(file_name(&name)))?;
         fsync(dir)?;
         Ok(Written {
             name,
             bytes: header.file_len,
-            not_stored: lens.iter().filter(|l| **l == 0).count() as u64,
+            not_stored: u64::from(header.dropped),
             steps,
         })
     }
@@ -805,10 +893,32 @@ impl From<ReadError> for RecordError {
     }
 }
 
+/// Which file it is and when it was last changed. Whatever is written to a
+/// file, or put in its place, has another: the system sets `ctime`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Stamp {
+    file: (u64, u64),
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl Stamp {
+    fn of(about: &Metadata) -> Stamp {
+        Stamp {
+            file: (about.dev(), about.ino()),
+            len: about.len(),
+            mtime: (about.mtime(), about.mtime_nsec()),
+            ctime: (about.ctime(), about.ctime_nsec()),
+        }
+    }
+}
+
 /// An open file and the size it had then. Every read is made here.
 pub(super) struct Sized {
     file: File,
     len: u64,
+    stamp: Stamp,
 }
 
 impl Sized {
@@ -827,7 +937,12 @@ impl Sized {
         if len > cap {
             return Err(OpenError::Invalid("too large"));
         }
-        Ok(Sized { file, len })
+        let stamp = Stamp::of(&about);
+        Ok(Sized { file, len, stamp })
+    }
+
+    pub(super) fn stamp(&self) -> Stamp {
+        self.stamp
     }
 
     /// The size the file had when it was opened.
@@ -900,54 +1015,96 @@ impl<'a> Stream<'a> {
     }
 }
 
+/// What checking a prepared file found in it.
+pub(super) struct Checked {
+    header: Header,
+    /// The dropped paths, by hash: no more than [`MAX_DROPPED`].
+    dropped: Vec<[u8; 32]>,
+}
+
 /// An open prepared file. `Debug` shows a count.
 pub struct PreparedFile {
     file: Sized,
-    header: Header,
+    checked: Arc<Checked>,
 }
 
 impl fmt::Debug for PreparedFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PreparedFile")
-            .field("records", &self.header.entries)
+            .field("records", &self.checked.header.entries)
             .finish_non_exhaustive()
     }
 }
 
+/// One of the two files of [`PreparedFile::same_places`].
+pub(super) enum Side {
+    Own,
+    Other,
+}
+
 impl PreparedFile {
-    /// Open the file at `path`, whose name-hash is to be `name`. Its header,
-    /// size and whole directory are checked, and that they are what the name
-    /// says; its records and places are when they are read. A link is not followed.
-    pub fn open(path: &Path, name: &[u8; 32]) -> Result<PreparedFile, OpenError> {
-        let file = Sized::open(path, MAX_FILE_BYTES)?;
+    /// Open the file at `path`, whose name-hash is to be `name`, and
+    /// [`check`](Self::check) it. A link is not followed.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub(super) fn open(path: &Path, name: &[u8; 32]) -> Result<PreparedFile, OpenError> {
+        PreparedFile::check(Sized::open(path, MAX_FILE_BYTES)?, name)
+    }
+
+    /// As a table opens it, with no table (tests).
+    #[cfg(feature = "test-seams")]
+    pub fn open_for_test(path: &Path, name: &[u8; 32]) -> Result<PreparedFile, OpenError> {
+        PreparedFile::open(path, name)
+    }
+
+    /// `file` as the prepared file of the name-hash `name`. Its header, size
+    /// and whole directory are read and checked, and that they are what the
+    /// name says; its records and places are when they are read.
+    pub(super) fn check(file: Sized, name: &[u8; 32]) -> Result<PreparedFile, OpenError> {
         let mut head = [0; HEADER_LEN];
         file.read(&mut head, 0)?;
         let header = Header::decode(&head, file.len).map_err(OpenError::Invalid)?;
-        let directory = check_directory(&file, &header)?;
+        let (directory, dropped) = check_directory(&file, &header)?;
         if name_hash(&head, &directory) != *name {
             return Err(OpenError::Invalid("not what its name says"));
         }
-        Ok(PreparedFile { file, header })
+        let checked = Arc::new(Checked { header, dropped });
+        Ok(PreparedFile { file, checked })
     }
 
-    /// The file's size.
-    pub(super) fn len(&self) -> u64 {
-        self.file.len
+    /// `file`, whose [`Stamp`] is that of the one that was `checked`.
+    pub(super) fn known(file: Sized, checked: Arc<Checked>) -> PreparedFile {
+        PreparedFile { file, checked }
+    }
+
+    /// What it was found to be, and of which file.
+    pub(super) fn checked(&self) -> (Stamp, Arc<Checked>) {
+        (self.file.stamp, self.checked.clone())
+    }
+
+    fn header(&self) -> &Header {
+        &self.checked.header
+    }
+
+    /// Whether the record of the file at `path` was over the cap.
+    pub(super) fn dropped(&self, path: &str) -> bool {
+        let dropped = &self.checked.dropped;
+        dropped.binary_search(&dropped_hash(path)).is_ok()
     }
 
     /// What its header says it is of: see [`binding`].
     pub(super) fn binding(&self) -> &[u8; 32] {
-        &self.header.binding
+        &self.header().binding
     }
 
     /// Whether `a`, a list of this file, and `b`, one of `other`, name the
-    /// same places. The lists of both are in order of path.
+    /// same places. The lists of both are in order of path. An error is with
+    /// the file that it is of.
     pub(super) fn same_places(
         &self,
         a: &PlaceList,
         other: &PreparedFile,
         b: &PlaceList,
-    ) -> Result<bool, RecordError> {
+    ) -> Result<bool, (Side, RecordError)> {
         if a.places.len() != b.places.len() {
             return Ok(false);
         }
@@ -962,8 +1119,9 @@ impl PreparedFile {
             if equal == Some((x.0, y.0)) {
                 continue;
             }
-            self.entry(x.0, &mut mine)?;
-            other.entry(y.0, &mut theirs)?;
+            self.entry(x.0, &mut mine).map_err(|e| (Side::Own, e))?;
+            let entry = other.entry(y.0, &mut theirs);
+            entry.map_err(|e| (Side::Other, e))?;
             if mine != theirs {
                 return Ok(false);
             }
@@ -995,7 +1153,7 @@ impl PreparedFile {
     /// What is stored for the file at `path`, with no check of who asks: see
     /// [`lookup_in`]. It holds that one record in memory.
     fn record(&self, path: &str) -> Result<Stored, RecordError> {
-        let (mut low, mut high) = (0, self.header.entries);
+        let (mut low, mut high) = (0, self.header().entries);
         let mut found = String::new();
         while low < high {
             let middle = low + (high - low) / 2;
@@ -1010,7 +1168,7 @@ impl PreparedFile {
                     if record_hash(&bytes) != entry.hash {
                         return Err(RecordError::Bad);
                     }
-                    let record = Record::parse(bytes, path, &entry, self.header.lists);
+                    let record = Record::parse(bytes, path, &entry, self.header().lists);
                     return record.map(Stored::Record).ok_or(RecordError::Bad);
                 }
             }
@@ -1020,7 +1178,7 @@ impl PreparedFile {
 
     /// Place list `n`, with no check of who asks.
     fn list(&self, n: u32) -> Result<PlaceList, RecordError> {
-        let header = &self.header;
+        let header = self.header();
         if n >= header.lists {
             return Err(RecordError::Bad);
         }
@@ -1058,14 +1216,14 @@ impl PreparedFile {
 
     /// Entry `n` of the directory, and its path in `path`.
     fn entry(&self, n: u32, path: &mut String) -> Result<Entry, RecordError> {
-        if n >= self.header.entries {
+        if n >= self.header().entries {
             return Err(RecordError::Bad);
         }
         let mut b = [0; ENTRY_LEN];
-        let at = self.header.entries_at + u64::from(n) * ENTRY_LEN as u64;
+        let at = self.header().entries_at + u64::from(n) * ENTRY_LEN as u64;
         self.file.read(&mut b, at)?;
         let entry = Entry::decode(&b).ok_or(RecordError::Bad)?;
-        let at = self.header.paths_at.checked_add(entry.path_at);
+        let at = self.header().paths_at.checked_add(entry.path_at);
         let mut bytes = std::mem::take(path).into_bytes();
         bytes.clear();
         bytes.resize(entry.path_len as usize, 0);
@@ -1075,9 +1233,12 @@ impl PreparedFile {
     }
 }
 
-/// Check every list, entry and path, and that each part of the file is where
-/// the one before it ends. The hashes of the three.
-fn check_directory(file: &Sized, header: &Header) -> Result<[blake3::Hash; 3], OpenError> {
+/// The hashes of a directory's four parts, and its dropped paths.
+type Directory = ([blake3::Hash; 4], Vec<[u8; 32]>);
+
+/// Check every list, entry, path and dropped path, and that each part of the
+/// file is where the one before it ends.
+fn check_directory(file: &Sized, header: &Header) -> Result<Directory, OpenError> {
     let bad = OpenError::Invalid;
     let mut lists = Stream::new(file, header.lists_at, header.entries_at);
     let mut place = 0u64;
@@ -1102,9 +1263,10 @@ fn check_directory(file: &Sized, header: &Header) -> Result<[blake3::Hash; 3], O
     }
     let lists = lists.finish().ok_or(bad("directory length"))?;
     let mut entries = Stream::new(file, header.entries_at, header.paths_at);
-    let mut paths = Stream::new(file, header.paths_at, header.file_len);
+    let mut paths = Stream::new(file, header.paths_at, header.dropped_at());
     let (mut path_at, mut record_at) = (0u64, HEADER_LEN as u64);
     let mut last = Vec::new();
+    let mut without = Vec::new();
     for _ in 0..header.entries {
         let b = entries.next(ENTRY_LEN)?.try_into().expect("an entry");
         let entry = Entry::decode(b).ok_or(bad("directory entry"))?;
@@ -1118,8 +1280,15 @@ fn check_directory(file: &Sized, header: &Header) -> Result<[blake3::Hash; 3], O
         if path <= &last[..] {
             return Err(bad("directory order"));
         }
-        if std::str::from_utf8(path).is_err() {
+        let Ok(text) = std::str::from_utf8(path) else {
             return Err(bad("a path that is not UTF-8"));
+        };
+        if entry.record_len == 0 {
+            // So this is no longer than the header says.
+            if without.len() == header.dropped as usize {
+                return Err(bad("dropped paths"));
+            }
+            without.push(dropped_hash(text));
         }
         last.clear();
         last.extend_from_slice(path);
@@ -1127,8 +1296,16 @@ fn check_directory(file: &Sized, header: &Header) -> Result<[blake3::Hash; 3], O
     if record_at != header.places_at {
         return Err(bad("records' length"));
     }
-    match (entries.finish(), paths.finish()) {
-        (Some(e), Some(p)) => Ok([lists, e, p]),
+    // The paths are different, so their hashes are.
+    without.sort_unstable();
+    let mut dropped = Stream::new(file, header.dropped_at(), header.file_len);
+    for hash in &without {
+        if dropped.next(DROPPED_LEN)? != hash {
+            return Err(bad("dropped paths"));
+        }
+    }
+    match (entries.finish(), paths.finish(), dropped.finish()) {
+        (Some(e), Some(p), Some(d)) => Ok(([lists, e, p, d], without)),
         _ => Err(bad("directory length")),
     }
 }
@@ -1208,14 +1385,15 @@ impl Source for PreparedFile {
     type List<'a> = PlaceList;
 
     fn is_of(&self, view: View<'_>) -> bool {
-        self.header.binding == binding(view.repo, view.commit, &view.listing.identity)
+        self.header().binding == binding(view.repo, view.commit, &view.listing.identity)
     }
 
     fn said(&self, path: &str, range: &Range<usize>) -> Result<Said<PlaceList>, RecordError> {
         let record = match self.record(path)? {
             Stored::Record(r) => r,
-            // The writer's count tells the operator of the second.
-            Stored::None | Stored::TooLarge => return Ok(Said::default()),
+            Stored::None => return Ok(Said::default()),
+            // The writer's count tells the operator.
+            Stored::TooLarge => return Ok(Said::dropped()),
         };
         let lists = record.lists_at(range);
         let bound = vec![record.content_id];
@@ -1225,6 +1403,7 @@ impl Source for PreparedFile {
         Ok(Said {
             bound,
             lists: lists.collect::<Result<_, _>>()?,
+            dropped: false,
         })
     }
 
@@ -1266,14 +1445,27 @@ impl Source for PreparedFile {
 /// record was not stored has no labels.
 ///
 /// The places of a label, and those that say that it has too many, are looked
-/// for in `view`'s listing here as there, by the same function.
-pub fn lookup_in(
+/// for in `view`'s listing here as there, by the same function. An ordinary
+/// build answers through a [`table`](super::table) only.
+#[cfg(any(test, feature = "test-seams"))]
+pub(super) fn lookup_in(
     file: &PreparedFile,
     view: View<'_>,
     path: &str,
     range: Range<usize>,
 ) -> Result<Label, RecordError> {
     decide(file, view, path, range)
+}
+
+/// [`lookup_in`], for tests outside this crate.
+#[cfg(feature = "test-seams")]
+pub fn lookup_in_for_test(
+    file: &PreparedFile,
+    view: View<'_>,
+    path: &str,
+    range: Range<usize>,
+) -> Result<Label, RecordError> {
+    lookup_in(file, view, path, range)
 }
 
 #[cfg(test)]
@@ -1292,6 +1484,7 @@ mod tests {
         let file = Sized {
             file: File::open(&path).unwrap(),
             len: 4,
+            stamp: Stamp::default(),
         };
         let read = |n: usize, at: u64| {
             let mut b = vec![0; n];
@@ -1308,6 +1501,38 @@ mod tests {
     fn no_path_that_an_index_can_name_is_too_long() {
         let document = lanternfish_nav::scip::ScipLimits::default().path_bytes;
         assert_eq!(MAX_PATH_BYTES, MAX_ROOT_BYTES + 1 + document);
+    }
+
+    /// What cleanup may remove is of the exact shapes that are written.
+    #[test]
+    fn a_temporary_name_has_one_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let made: Vec<_> = (0..3)
+            .map(|_| temp_in(dir.path(), EXTENSION).unwrap())
+            .collect();
+        let names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names.len(), 3);
+        for name in &names {
+            assert!(is_temp(name, EXTENSION), "{name}");
+            assert!(!is_temp(name, "scip.lfscip") && !is_file_name(name));
+            assert!(!is_temp(&name[..name.len() - 1], EXTENSION));
+            assert!(!is_temp(&format!("{name}0"), EXTENSION));
+            assert!(!is_temp(&name.replace("lfprep-", "lfprep-G"), EXTENSION));
+        }
+        drop(made);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let good = file_name(&[0xab; 32]);
+        assert!(is_file_name(&good));
+        for bad in [&good[1..], &format!("0{good}"), &good.replace('a', "A")] {
+            assert!(!is_file_name(bad), "{bad}");
+        }
+        for bad in ["x.lfprep", ".lfprep", "lfprep", ""] {
+            assert!(!is_file_name(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -1470,7 +1695,7 @@ mod tests {
         // One list, however many symbols have it.
         let path = dir.path().join(file_name(&written.name));
         let file = PreparedFile::open(&path, &written.name).unwrap();
-        assert_eq!(file.header.lists, 1);
+        assert_eq!(file.header().lists, 1);
     }
 
     /// A symbol that only a file without a stored record has.
@@ -1487,6 +1712,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let written = p.write_file(dir.path()).unwrap();
         assert_eq!(written.not_stored, 1);
-        assert_eq!(written.bytes as usize, HEADER_LEN + ENTRY_LEN + 3);
+        let want = HEADER_LEN + ENTRY_LEN + 3 + DROPPED_LEN;
+        assert_eq!(written.bytes as usize, want);
     }
 }

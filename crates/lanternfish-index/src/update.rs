@@ -528,8 +528,8 @@ pub struct GcReport {
 /// Unlink everything an update or compaction may have left that `rec` does
 /// not name, honouring reader pins (design `serving-incremental.md` §2.4):
 /// `CURRENT.tmp`; unnamed `segments/ov-*` and `segments/base-*`; the
-/// in-place base files once the base lives in a segment; and pin files of
-/// segments that are gone. Runs only under the publish lock held exclusive
+/// in-place base files once the base lives in a segment, but for prepared
+/// files that a live segment's SCIP table names; and pin files of segments that are gone. Runs only under the publish lock held exclusive
 /// (`_guard`).
 ///
 /// A garbage segment is unlinked only after GC takes its pin exclusive (a
@@ -573,7 +573,7 @@ pub fn collect_garbage(
             .map(|n| dir.join(n))
             .filter(|p| p.exists())
             .collect();
-        files.extend(table::files_in(dir, false)?);
+        files.extend(table::unnamed_files_in(dir, rec)?);
         if !files.is_empty() {
             cands.insert(BASE_IN_PLACE_PIN.to_owned(), files);
         }
@@ -708,9 +708,13 @@ fn clean_before_build(dir: &Path, cur: &SnapshotRecord, mode: PublishMode) -> Re
     // once the base has left the root). Never a live file.
     if cur.base.dir == BASE_IN_PLACE {
         let tmp = dir.join(nav::NAV_TMP_FILE);
-        let nav_tmp = tmp.exists().then_some(tmp);
-        for tmp in nav_tmp.into_iter().chain(table::files_in(dir, true)?) {
+        if tmp.exists() {
             remove_path(&tmp)?;
+            r.removed += 1;
+        }
+        for tmp in table::files_in(dir, true)? {
+            // Regular files, so not `remove_path`: it takes directories too.
+            fs::remove_file(&tmp).with_context(|| format!("removing {}", tmp.display()))?;
             r.removed += 1;
         }
     }

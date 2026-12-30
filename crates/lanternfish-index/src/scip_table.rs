@@ -1,14 +1,14 @@
 //! The table: which prepared files serve which commits, for one segment.
 //!
 //! [`write`] puts it into a segment's directory as `scip.lfscip`,
-//! [`Table::open`] checks it and every file it names, [`Table::commit`] gives
-//! the files of one commit, and [`lookup`] answers from them as
+//! [`Table::open`] checks it, [`Table::commit`] checks and gives the files of
+//! one commit, and [`lookup`] answers from them as
 //! [`super::lookup`] does from memory, by the same deciding function. Nothing
 //! publishes it yet.
 //!
 //! ```text
 //! 0    magic            [u8; 8] = b"LNFSSCP1"
-//! 8    format           u32     = 1
+//! 8    format           u32     = 2
 //! 12   rows             u32
 //! 16   scheme           [u8; 32]
 //! 48   segment          [u8; 32]
@@ -37,16 +37,33 @@
 //! # The operator section
 //!
 //! What each row was made from ([`Produced`]), in the rows' order: the hash of
-//! the store's manifest, and each index's hash and root. **It is for operators
-//! only, and the lookup path never reads it:** opening a table takes these
-//! bytes through the checksum and does not decode or keep them, and nothing in
-//! the lookup section depends on them, not even its length. Only [`produced`]
-//! decodes them. One row:
+//! the store's manifest, and each index's hash and a hash of its root. **It is
+//! for operators only, and the lookup path never reads it:** opening a table
+//! takes these bytes through the checksum and does not decode or keep them,
+//! and nothing in the lookup section depends on them, not even its length.
+//! Only [`produced`] decodes them. One row:
 //!
 //! ```text
 //! manifest [u8; 32], indexes u32,
-//! indexes x { sha256 [u8; 32], root_len u32, root }
+//! indexes x { sha256 [u8; 32], root [u8; 32] }
 //! ```
+//!
+//! # Size
+//!
+//! Every limit is of one row, so no repository can take the room of another.
+//! A row has at most [`MAX_ROW_FILES`] files and [`MAX_ROW_OPERATOR_BYTES`] of
+//! operator data. One over either is left out of the table: its commit has no
+//! precise data, [`write`] says so for the operator's log, and every other row
+//! is written. A table of `R` rows is at most
+//!
+//! ```text
+//! 96 + R * (40 + 48 * MAX_ROW_FILES + MAX_ROW_OPERATOR_BYTES) + 32
+//!   = 128 + 7244 * R bytes
+//! ```
+//!
+//! so 1.8 GB for 250,000 commits with 64 files and 64 indexes each, and 188
+//! bytes for each more with one of both. [`MAX_ROWS`] is only where the
+//! format's u32 counts end.
 //!
 //! # What holds
 //!
@@ -55,129 +72,209 @@
 //! - `segment` binds the table to the segment as `nav.lfnav` is bound, over the
 //!   same bytes of the index files, in a domain of its own. It does not depend
 //!   on `nav.lfnav`.
-//! - **All or nothing.** When anything about the table or about any file it
-//!   names is not as it says, no row is served: [`Opened::Off`]. A table that
-//!   is partly good must not serve, so that a withdrawn index never comes back.
-//!   That is also so when a file goes bad after the table was opened: see
-//!   [`Table::commit`].
+//! - **All or nothing.** When anything about the table or about a file it
+//!   names is found not to be as it says, no row is served, whichever row the
+//!   file is of. A table that is partly good must not serve, so that a
+//!   withdrawn index never comes back.
+//! - **A file is verified when it is first used, not when the table is
+//!   opened.** Opening checks the whole table, and of each file only that a
+//!   regular file of the right size is there. That keeps the rule above: no
+//!   byte of a file is served before that file was verified, and a bad file
+//!   that is found later turns every row off from then on, also for whoever
+//!   holds a [`Commit`] already. Until then the other rows serve, each from
+//!   files that were found good.
+//! - **Off is for good, unless the failure is passing.** An error that says
+//!   nothing about the file ([`PASSING`]) costs that one lookup its label and
+//!   leaves the table on.
 //! - **One table.** Nothing here looks at another segment's table. A commit
 //!   without a row in this one has no precise data, whatever older tables say.
-//! - What is for operators is [`OperatorOnly`], which no answer can hold.
+//! - What is for operators is [`OperatorOnly`]. It is returned beside an
+//!   answer and never in one.
+//!
+//! # Cost
+//!
+//! Opening a table reads the table once and makes one `lstat` for each file it
+//! names. The first use of a commit reads the header and directory of its
+//! files; what was found is kept in memory, about 300 bytes a file. Each later
+//! use opens the file and makes one `fstat`: a file that is the one which was
+//! verified, by its device, inode, size and times, is not read again, and any
+//! other is verified anew. No file stays open between uses, or the commits in
+//! use would take the process's file descriptors. Two first uses at once may
+//! each verify.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use lanternfish_core::BlobKey;
-use lanternfish_nav::scip_store::MAX_ROOT_BYTES;
+use lanternfish_nav::scip_store::MAX_COMMIT_INDEXES;
 
 use super::prepared::{
-    self, OpenError, PlaceList, PreparedFile, ReadError, RecordError, Sized, Written, file_name,
-    hash_at, hash_fields, u32_at, u64_at,
+    self, Checked, MAX_FILE_BYTES, OpenError, PlaceList, PreparedFile, ReadError, RecordError,
+    Side, Sized, Stamp, Written, file_name, hash_at, hash_fields, temp_in, u32_at, u64_at,
 };
 use super::{Label, Said, Source, View, decide};
 use crate::nav::index_header_bytes;
-use crate::snapshot::{OVERLAY_FILE, fsync, write_synced};
+use crate::snapshot::{OVERLAY_FILE, SnapshotRecord, fsync};
 use crate::update::{test_fault, test_io_fault};
 
 /// The table of a segment directory.
 pub const TABLE_FILE: &str = "scip.lfscip";
-/// Its temporary name while it is written.
-pub const TABLE_TMP_FILE: &str = "scip.lfscip.tmp";
-/// Most rows of a table: served commits that have prepared files.
-pub const MAX_ROWS: usize = 1 << 16;
-/// Most prepared files that a table names.
-pub const MAX_FILES: usize = 1 << 17;
 /// Most prepared files of one row.
 pub const MAX_ROW_FILES: usize = 64;
-/// Most bytes of a table, the operator section included.
-pub const MAX_TABLE_BYTES: u64 = 64 << 20;
+/// Most bytes of the operator section that are of one row: what a commit at
+/// the store's limit of indexes takes.
+pub const MAX_ROW_OPERATOR_BYTES: usize = ROW_FIXED + MAX_COMMIT_INDEXES * INDEX_LEN;
+/// Where the format ends, and no limit that is shared out: the files of so
+/// many full rows are still counted by a u32.
+pub const MAX_ROWS: usize = u32::MAX as usize / MAX_ROW_FILES;
+const MAX_FILES: usize = MAX_ROWS * MAX_ROW_FILES;
+/// The bytes of a table of [`MAX_ROWS`] full rows.
+const MAX_TABLE_BYTES: u64 = (HEADER_LEN + SUM_LEN) as u64
+    + MAX_ROWS as u64 * (ROW_LEN + MAX_ROW_FILES * FILE_LEN + MAX_ROW_OPERATOR_BYTES) as u64;
 
 const MAGIC: [u8; 8] = *b"LNFSSCP1";
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const HEADER_LEN: usize = 96;
 const ROW_LEN: usize = 40;
 const FILE_LEN: usize = 48;
 const SUM_LEN: usize = 32;
+/// A row of the operator section besides its indexes, and one index.
+const ROW_FIXED: usize = 36;
+const INDEX_LEN: usize = 64;
 /// Bytes of the operator section that are read at once for the checksum.
 const BUFFER: usize = 64 << 10;
 
 // ----------------------------------------------------------- operator values
 
-/// A value for the operator's log and never for an answer: a reason, a file's
-/// name, a hash or a count. It has no `Display`, no `Serialize` and no
-/// conversion, and `Debug` does not show it.
+/// Something for the operator's log and never for an answer. It has no
+/// `Display`, no `Serialize` and no conversion, and `Debug` does not show it.
+/// The one way out is [`for_log`](Self::for_log), which gives a [`LogRecord`].
 ///
 /// An answer has no place for one:
 ///
 /// ```compile_fail,E0308
-/// use lanternfish_index::scip::{Label, table::{Event, OperatorOnly}};
-/// fn told(event: OperatorOnly<Event>) -> Label {
+/// use lanternfish_index::scip::{Label, table::OperatorOnly};
+/// fn told(event: OperatorOnly) -> Label {
 ///     Label::Places(vec![event])
 /// }
 /// ```
 ///
 /// ```compile_fail,E0277
-/// use lanternfish_index::scip::table::{Event, OperatorOnly};
-/// fn told(event: OperatorOnly<Event>) -> String {
+/// use lanternfish_index::scip::table::OperatorOnly;
+/// fn told(event: OperatorOnly) -> String {
 ///     serde_json::to_string(&event).unwrap()
 /// }
 /// ```
 ///
 /// ```compile_fail,E0277
-/// use lanternfish_index::scip::table::{Event, OperatorOnly};
-/// fn told(event: OperatorOnly<Event>) -> String {
+/// use lanternfish_index::scip::table::OperatorOnly;
+/// fn told(event: OperatorOnly) -> String {
 ///     format!("{event}")
 /// }
 /// ```
 #[derive(Clone, PartialEq, Eq)]
-pub struct OperatorOnly<T>(T);
+#[must_use = "an operator is to be told"]
+pub struct OperatorOnly(LogRecord);
 
-impl<T> OperatorOnly<T> {
-    /// The value, for the operator's log.
-    pub fn for_log(&self) -> &T {
-        &self.0
+impl OperatorOnly {
+    /// The record to write to the operator's log.
+    pub fn for_log(self) -> LogRecord {
+        self.0
     }
 }
 
-impl<T> fmt::Debug for OperatorOnly<T> {
+impl fmt::Debug for OperatorOnly {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("OperatorOnly(..)")
     }
 }
 
-/// Why a table serves nothing. Handed out as [`OperatorOnly`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum OffReason {
-    /// The segment has no table: nothing is wrong.
-    #[error("the segment has no table")]
-    NoTable,
-    /// The files that the segment's binding is made from could not be read.
-    #[error("the segment of a table: {0}")]
-    Segment(String),
-    /// The table could not be read, or is not one that this build wrote for
-    /// this segment.
-    #[error("the table: {0}")]
-    Table(String),
-    /// A prepared file is not what the table says.
-    #[error("prepared file {name}: {why}")]
-    File { name: String, why: String },
+/// One record of the operator's log. It too has no `Display` and no
+/// `Serialize`, and `Debug` shows its kind alone: the log's writer takes the
+/// fields.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LogRecord {
+    pub kind: LogKind,
+    /// The prepared file that it is about, by name.
+    pub file: Option<String>,
+    pub text: String,
 }
 
-/// What an operator may log of a lookup. Handed out as [`OperatorOnly`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum Event {
-    /// A file went bad after the table was opened: the table is off from now
-    /// on.
-    #[error("the table is off: {0}")]
-    Off(OffReason),
-    /// A record of this prepared file could not be used: the range has no
-    /// label.
-    #[error("prepared file {name}: {why}")]
-    Record { name: String, why: String },
+impl fmt::Debug for LogRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LogRecord")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a [`LogRecord`] says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LogKind {
+    /// Off: the segment has no table. Nothing is wrong.
+    NoTable,
+    /// Off: the files that the segment's binding is made from could not be
+    /// read.
+    Segment,
+    /// Off: the table could not be read, or is not one that this build wrote
+    /// for this segment.
+    Table,
+    /// Off: a prepared file is not what the table says, or cannot be read.
+    File,
+    /// A record of the file could not be used: the range has no label. The
+    /// table is still on.
+    Record,
+    /// The file could not be read just now ([`PASSING`]): the range has no
+    /// label. The table is still on.
+    Passing,
+    /// Rows that were over a limit of one row and are not in the table.
+    LeftOut,
+    /// What the rows were made from.
+    Produced,
+}
+
+fn told(kind: LogKind, text: impl fmt::Display) -> OperatorOnly {
+    OperatorOnly(LogRecord {
+        kind,
+        file: None,
+        text: text.to_string(),
+    })
+}
+
+fn told_of(kind: LogKind, name: &[u8; 32], text: impl fmt::Display) -> OperatorOnly {
+    let mut told = told(kind, text);
+    told.0.file = Some(file_name(name));
+    told
+}
+
+/// The I/O errors that say nothing about the file and pass by themselves, so
+/// they do not turn a table off:
+///
+/// - `EMFILE`, `ENFILE`: the process or the system has too many open files;
+/// - `ENOMEM`: the system had no memory for the call;
+/// - `EINTR`: a signal came in between;
+/// - `EAGAIN`: the file would have had to be waited for (it is opened without
+///   waiting, and another process may hold a lease on it).
+///
+/// Every other one turns it off, also where that is not sure: `EIO` and
+/// `ESTALE` may be of a disk or a server that comes back, but the bytes may as
+/// well be gone; and `EACCES` is no reason to go on with the other rows.
+pub const PASSING: [i32; 5] = [
+    libc::EMFILE,
+    libc::ENFILE,
+    libc::ENOMEM,
+    libc::EINTR,
+    libc::EAGAIN,
+];
+
+fn is_passing(e: &io::Error) -> bool {
+    e.raw_os_error().is_some_and(|n| PASSING.contains(&n))
 }
 
 // ----------------------------------------------------------------- segment
@@ -231,6 +328,15 @@ impl Segment {
         ))
     }
 
+    /// The segments that `rec`, the record of the index directory `dir`,
+    /// names.
+    fn live(dir: &Path, rec: &SnapshotRecord) -> Vec<Segment> {
+        let base = dir.join(&rec.base.dir);
+        let overlay = rec.overlay.as_ref();
+        let overlay = overlay.map(|o| Segment::overlay(&dir.join(&o.dir), &base, o.docs > 0));
+        [Segment::base(&base)].into_iter().chain(overlay).collect()
+    }
+
     /// The directory that a file is linked in; none for the base of a base.
     fn dir_of(&self, linked: Linked) -> Option<&Path> {
         match linked {
@@ -240,10 +346,15 @@ impl Segment {
     }
 }
 
-/// The names in `dir` that belong to this module and to [`prepared`]: the
-/// table, prepared files and what a killed writer of either left. The table is
-/// first, so that whoever removes them in this order never leaves one that
-/// names files which are gone. Only `temporary`: only what a writer left.
+/// The regular files in `dir` that belong to this module and to [`prepared`]
+/// by their exact names: the table, prepared files and what a killed writer of
+/// either left. A directory, a link or another name is not ours, whatever it
+/// looks like. The table is first, so that whoever removes them in this order
+/// never leaves one that names files which are gone. Only `temporary`: only
+/// what a writer left.
+///
+/// Remove them with `fs::remove_file`, which follows no link and takes no
+/// directory.
 pub(crate) fn files_in(dir: &Path, temporary: bool) -> anyhow::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     let entries = match fs::read_dir(dir) {
@@ -255,10 +366,12 @@ pub(crate) fn files_in(dir: &Path, temporary: bool) -> anyhow::Result<Vec<PathBu
         Err(e) => return Err(anyhow::Error::new(e).context(format!("listing {}", dir.display()))),
     };
     for entry in entries {
-        let name = entry?.file_name();
+        let entry = entry?;
+        let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let left = name == TABLE_TMP_FILE || name.starts_with(prepared::TMP_PREFIX);
-        if left || !temporary && is_segment_file(name) {
+        let ours = is_temp(name) || !temporary && is_segment_file(name);
+        // The type of the entry itself: a link is none.
+        if ours && entry.file_type()?.is_file() {
             found.push((name != TABLE_FILE, dir.join(name)));
         }
     }
@@ -266,15 +379,42 @@ pub(crate) fn files_in(dir: &Path, temporary: bool) -> anyhow::Result<Vec<PathBu
     Ok(found.into_iter().map(|(_, path)| path).collect())
 }
 
+fn is_temp(name: &str) -> bool {
+    [TABLE_FILE, prepared::EXTENSION]
+        .iter()
+        .any(|target| prepared::is_temp(name, target))
+}
+
 /// Whether `name` is that of a table, of a prepared file, or of one that is
 /// being written.
 pub fn is_segment_file(name: &str) -> bool {
-    name == TABLE_FILE
-        || name == TABLE_TMP_FILE
-        || name.starts_with(prepared::TMP_PREFIX)
-        || name
-            .strip_suffix(prepared::EXTENSION)
-            .is_some_and(|stem| stem.ends_with('.'))
+    name == TABLE_FILE || prepared::is_file_name(name) || is_temp(name)
+}
+
+/// [`files_in`] the index directory `dir`, once the base has left it for a
+/// segment of its own: without the prepared files that a table of a segment
+/// that `rec` names has too. When such a table is there and cannot be read,
+/// without any prepared file: which ones it names is not known.
+pub(crate) fn unnamed_files_in(dir: &Path, rec: &SnapshotRecord) -> anyhow::Result<Vec<PathBuf>> {
+    let mut files = files_in(dir, false)?;
+    let name = |path: &Path| path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+    let is_prepared = |path: &Path| name(path).is_some_and(|n| prepared::is_file_name(&n));
+    if !files.iter().any(|p| is_prepared(p)) {
+        return Ok(files);
+    }
+    let mut named = HashSet::new();
+    for segment in Segment::live(dir, rec) {
+        match read(&segment) {
+            Ok((lookup, ..)) => named.extend(lookup.files.iter().map(|f| file_name(&f.name))),
+            Err(why) if why.0.kind == LogKind::NoTable => {}
+            Err(_) => {
+                files.retain(|p| !is_prepared(p));
+                return Ok(files);
+            }
+        }
+    }
+    files.retain(|p| name(p).is_none_or(|n| !named.contains(&n)));
+    Ok(files)
 }
 
 /// Remove the table and every prepared file from `dir`.
@@ -322,20 +462,54 @@ impl fmt::Debug for TableFile {
     }
 }
 
-/// What a row was made from: for operators only.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// What a row was made from: for operators only, so `Debug` shows a count.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Produced {
-    /// A hash of the store's manifest of the commit.
-    pub manifest: [u8; 32],
-    /// The SHA-256 and the root of each index, in any order; read back, they
-    /// are sorted.
-    pub indexes: Vec<([u8; 32], String)>,
+    manifest: [u8; 32],
+    /// The SHA-256 and the [`root_hash`] of each index, sorted.
+    indexes: Vec<([u8; 32], [u8; 32])>,
+}
+
+impl Produced {
+    /// `manifest` is a hash of the store's manifest of the commit, and
+    /// `indexes` the SHA-256 and the root of each index, in any order.
+    pub fn new<'a>(
+        manifest: [u8; 32],
+        indexes: impl IntoIterator<Item = ([u8; 32], &'a str)>,
+    ) -> Produced {
+        let hashed = indexes
+            .into_iter()
+            .map(|(sha, root)| (sha, root_hash(root)));
+        let mut indexes: Vec<_> = hashed.collect();
+        indexes.sort_unstable();
+        Produced { manifest, indexes }
+    }
+
+    /// Its bytes in the operator section.
+    fn len(&self) -> usize {
+        ROW_FIXED + self.indexes.len() * INDEX_LEN
+    }
+}
+
+impl fmt::Debug for Produced {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Produced")
+            .field("indexes", &self.indexes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a table keeps of an index's root: as long for every root.
+pub fn root_hash(root: &str) -> [u8; 32] {
+    hash_fields("lanternfish scip table root v1", &[root.as_bytes()])
 }
 
 /// One served commit that has prepared files. `Debug` shows a count.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Row {
     binding: [u8; 32],
+    /// The repository and the commit, for the operator's log only.
+    of: (String, String),
     files: Vec<TableFile>,
     produced: Produced,
 }
@@ -345,9 +519,20 @@ impl Row {
     pub fn new(view: View<'_>, files: Vec<TableFile>, produced: Produced) -> Row {
         Row {
             binding: binding_of(view),
+            of: (view.repo.to_string(), view.commit.to_string()),
             files,
             produced,
         }
+    }
+
+    /// Which limit of one row it is over.
+    fn over(&self) -> Option<String> {
+        let (files, bytes) = (self.files.len(), self.produced.len());
+        if files > MAX_ROW_FILES {
+            return Some(format!("{files} prepared files, over {MAX_ROW_FILES}"));
+        }
+        let over = bytes > MAX_ROW_OPERATOR_BYTES;
+        over.then(|| format!("{bytes} bytes of operator data, over {MAX_ROW_OPERATOR_BYTES}"))
     }
 }
 
@@ -392,27 +577,39 @@ pub enum WriteError {
 
 /// Write the table of `segment`, whose index files are there, with these
 /// rows, in any order: a temporary file, synced and renamed. The files that the
-/// rows name are not looked at: [`Table::open`] does that.
-pub fn write(segment: &Segment, rows: &[Row]) -> Result<(), WriteError> {
+/// rows name are not looked at: that is for whoever reads the table.
+///
+/// A row over a limit of one row ([`MAX_ROW_FILES`],
+/// [`MAX_ROW_OPERATOR_BYTES`]) is left out, and the others are written. What
+/// is given back says which were, for the operator's log.
+pub fn write(segment: &Segment, rows: &[Row]) -> Result<Option<OperatorOnly>, WriteError> {
+    let (rows, over): (Vec<&Row>, Vec<&Row>) = rows.iter().partition(|r| r.over().is_none());
     let bytes = encode(segment, rows)?;
-    let tmp = segment.dir.join(TABLE_TMP_FILE);
-    let renamed = write_synced(&tmp, &bytes).and_then(|()| {
-        test_fault("scip_table_tmp_written");
-        test_io_fault("scip_table_rename")?;
-        Ok(fs::rename(&tmp, segment.dir.join(TABLE_FILE))?)
-    });
-    if let Err(e) = renamed {
-        // What cannot be removed is garbage, as after a kill.
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    fsync(&segment.dir)?;
-    Ok(())
+    publish(segment, &bytes)?;
+    // Quoted: a name is no line of the log.
+    let mut lines: Vec<String> = over
+        .iter()
+        .filter_map(|r| Some(format!("{:?} at {:?}: {}", r.of.0, r.of.1, r.over()?)))
+        .collect();
+    lines.sort_unstable();
+    Ok((!lines.is_empty()).then(|| told(LogKind::LeftOut, lines.join("\n"))))
 }
 
-fn encode(segment: &Segment, rows: &[Row]) -> Result<Vec<u8>, WriteError> {
+fn publish(segment: &Segment, bytes: &[u8]) -> anyhow::Result<()> {
+    // What it cannot remove when it fails is garbage, as after a kill.
+    let (mut file, temp) = temp_in(&segment.dir, TABLE_FILE)?;
+    test_io_fault("scip_table_write")?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    test_fault("scip_table_tmp_written");
+    test_io_fault("scip_table_rename")?;
+    temp.rename(&segment.dir.join(TABLE_FILE))?;
+    fsync(&segment.dir)
+}
+
+/// The bytes of a table of `rows`, none of which is over a limit of one row.
+fn encode(segment: &Segment, mut rows: Vec<&Row>) -> Result<Vec<u8>, WriteError> {
     let bad = |what| Err(WriteError::Rows(what));
-    let mut rows: Vec<&Row> = rows.iter().collect();
     rows.sort_unstable_by_key(|r| r.binding);
     if rows.len() > MAX_ROWS {
         return bad("too many");
@@ -423,16 +620,13 @@ fn encode(segment: &Segment, rows: &[Row]) -> Result<Vec<u8>, WriteError> {
     let (mut table, mut files, mut operator) = (Vec::new(), Vec::new(), Vec::new());
     let mut count = 0;
     for row in &rows {
-        if !(1..=MAX_ROW_FILES).contains(&row.files.len()) {
-            return bad("no files of a commit, or too many");
+        if row.files.is_empty() {
+            return bad("no files of a commit");
         }
         table.extend(row.binding);
         table.extend((count as u32).to_le_bytes());
         table.extend((row.files.len() as u32).to_le_bytes());
         count += row.files.len();
-        if count > MAX_FILES {
-            return bad("too many files");
-        }
         let mut of_row = row.files.clone();
         of_row.sort_unstable();
         if of_row.windows(2).any(|w| w[0].name == w[1].name) {
@@ -446,24 +640,15 @@ fn encode(segment: &Segment, rows: &[Row]) -> Result<Vec<u8>, WriteError> {
             files.extend(f.bytes.to_le_bytes());
             files.extend([u8::from(f.linked == Linked::Base), 0, 0, 0, 0, 0, 0, 0]);
         }
-        let mut indexes: Vec<_> = row.produced.indexes.iter().collect();
-        indexes.sort_unstable();
         operator.extend(row.produced.manifest);
-        operator.extend((indexes.len() as u32).to_le_bytes());
-        for (sha256, root) in indexes {
-            if root.len() > MAX_ROOT_BYTES {
-                return bad("a root that is too long");
-            }
+        operator.extend((row.produced.indexes.len() as u32).to_le_bytes());
+        for (sha256, root) in &row.produced.indexes {
             operator.extend(sha256);
-            operator.extend((root.len() as u32).to_le_bytes());
-            operator.extend(root.as_bytes());
+            operator.extend(root);
         }
     }
     let operator_at = HEADER_LEN + table.len() + files.len();
     let len = operator_at + operator.len() + SUM_LEN;
-    if len as u64 > MAX_TABLE_BYTES {
-        return bad("too many bytes");
-    }
     let mut out = Vec::with_capacity(len);
     out.extend(MAGIC);
     out.extend(FORMAT.to_le_bytes());
@@ -483,8 +668,8 @@ fn encode(segment: &Segment, rows: &[Row]) -> Result<Vec<u8>, WriteError> {
 
 // ----------------------------------------------------------------- reading
 
-impl From<ReadError> for OffReason {
-    fn from(e: ReadError) -> OffReason {
+impl From<ReadError> for OperatorOnly {
+    fn from(e: ReadError) -> OperatorOnly {
         match e {
             ReadError::Outside => table_is("cut short"),
             ReadError::Io(e) => table_is(e),
@@ -492,8 +677,8 @@ impl From<ReadError> for OffReason {
     }
 }
 
-fn table_is(what: impl fmt::Display) -> OffReason {
-    OffReason::Table(what.to_string())
+fn table_is(what: impl fmt::Display) -> OperatorOnly {
+    told(LogKind::Table, what)
 }
 
 /// A row as it is read: its files are `files` of [`Lookup::files`].
@@ -511,10 +696,12 @@ struct Lookup {
 /// Read the table of `segment`. Everything about the table itself is checked
 /// here, and nothing about the files it names. Also the open table and where
 /// its operator section is.
-fn read(segment: &Segment) -> Result<(Lookup, Sized, Range<u64>), OffReason> {
+fn read(segment: &Segment) -> Result<(Lookup, Sized, Range<u64>), OperatorOnly> {
     let path = segment.dir.join(TABLE_FILE);
     let file = Sized::open(&path, MAX_TABLE_BYTES).map_err(|e| match e {
-        OpenError::Io(e) if e.kind() == ErrorKind::NotFound => OffReason::NoTable,
+        OpenError::Io(e) if e.kind() == ErrorKind::NotFound => {
+            told(LogKind::NoTable, "the segment has no table")
+        }
         OpenError::Io(e) => table_is(e),
         OpenError::Invalid(what) => table_is(what),
     })?;
@@ -540,7 +727,10 @@ fn read(segment: &Segment) -> Result<(Lookup, Sized, Range<u64>), OffReason> {
     let Some(sum_at) = sum_at.filter(|at| operator_at <= *at) else {
         return Err(table_is("cut short"));
     };
-    if u64_at(&head, 88) != operator_at {
+    // Nor is more hashed than the rows can have.
+    if u64_at(&head, 88) != operator_at
+        || sum_at - operator_at > (rows * MAX_ROW_OPERATOR_BYTES) as u64
+    {
         return Err(table_is("bounds"));
     }
     // Within the file and under the caps, so this much is there to be read.
@@ -562,7 +752,7 @@ fn read(segment: &Segment) -> Result<(Lookup, Sized, Range<u64>), OffReason> {
         return Err(table_is("checksum"));
     }
     let binding = segment.binding();
-    if hash_at(&head, 48) != binding.map_err(|e| OffReason::Segment(format!("{e:#}")))? {
+    if hash_at(&head, 48) != binding.map_err(|e| told(LogKind::Segment, format!("{e:#}")))? {
         return Err(table_is("bound to another segment"));
     }
     let lookup = decode(segment, &lookup, rows, files).map_err(table_is)?;
@@ -622,21 +812,25 @@ fn decode(
 }
 
 /// What opening a segment's table came to. It is never an error: the caller
-/// serves without precise data then.
+/// serves without precise data then, and may open the table again later.
 #[derive(Debug)]
 pub enum Opened {
     On(Table),
     /// No row is served, and why, for the operator's log.
-    Off(OperatorOnly<OffReason>),
+    Off(OperatorOnly),
 }
 
-/// The table of one segment, checked, with every file it names. `Debug` shows
-/// no count: it would be of every commit, whoever may see it.
+/// The table of one segment, checked, and what is known of its files. `Debug`
+/// shows no count: it would be of every commit, whoever may see it.
 pub struct Table {
     segment: Segment,
     lookup: Lookup,
     /// A file was found bad since the table was opened.
     off: AtomicBool,
+    /// The files that were found good, by their number in the table.
+    checked: Mutex<HashMap<usize, (Stamp, Arc<Checked>)>>,
+    #[cfg(feature = "test-seams")]
+    verified: std::sync::atomic::AtomicU64,
 }
 
 impl fmt::Debug for Table {
@@ -645,25 +839,37 @@ impl fmt::Debug for Table {
     }
 }
 
-/// What was found, and what the operator may log of finding it.
-#[derive(Debug)]
-pub struct Looked<T> {
-    pub found: T,
-    pub event: Option<OperatorOnly<Event>>,
+/// Why a file of a commit cannot be used.
+enum Fault {
+    /// It is not what the table says.
+    Bad(String),
+    /// It could not be read; see [`PASSING`].
+    Io(io::Error),
+}
+
+impl From<OpenError> for Fault {
+    fn from(e: OpenError) -> Fault {
+        match e {
+            OpenError::Io(e) => Fault::Io(e),
+            OpenError::Invalid(_) => Fault::Bad(e.to_string()),
+        }
+    }
 }
 
 impl Table {
-    /// Open the table of `segment` and every prepared file it names: each is
-    /// there, where its flag says, has the size that the table says, passes
-    /// [`PreparedFile::open`] and is bound to what its row is.
-    ///
-    /// This reads the header and directory of every file, one at a time, and
-    /// keeps none of them open.
+    /// Open the table of `segment`. Of each prepared file that it names, a
+    /// regular file of the size that the table says is there, where its flag
+    /// says. What is in it is verified by [`Table::commit`].
     pub fn open(segment: &Segment) -> Opened {
         let checked = read(segment).and_then(|(lookup, ..)| {
-            for row in &lookup.rows {
-                for file in &lookup.files[row.files.clone()] {
-                    open_file(segment, file, &row.binding)?;
+            for file in &lookup.files {
+                let bad = |why: &dyn fmt::Display| told_of(LogKind::File, &file.name, why);
+                let about = fs::symlink_metadata(path_of(segment, file)).map_err(|e| bad(&e))?;
+                if !about.is_file() {
+                    return Err(bad(&"no regular file"));
+                }
+                if about.len() != file.bytes {
+                    return Err(bad(&"another size"));
                 }
             }
             Ok(lookup)
@@ -673,95 +879,134 @@ impl Table {
                 segment: segment.clone(),
                 lookup,
                 off: AtomicBool::new(false),
+                checked: Mutex::default(),
+                #[cfg(feature = "test-seams")]
+                verified: Default::default(),
             }),
-            Err(why) => Opened::Off(OperatorOnly(why)),
+            Err(why) => Opened::Off(why),
         }
     }
 
+    /// Whether the table serves. Once it does not, no row has precise data
+    /// until the table is opened again: whoever says that precise data is on
+    /// reads this after a lookup. It is of the whole table, and says nothing
+    /// of which commits have rows.
+    pub fn is_on(&self) -> bool {
+        !self.off.load(Ordering::Acquire)
+    }
+
     /// The prepared files of `view`, opened; none when this table has no row
-    /// for it. No other table is asked.
+    /// for it. No other table is asked. The second is for the operator's log
+    /// only, and the first does not say whether there is one.
     ///
-    /// The files are checked again as [`Table::open`] did. When one is no
-    /// longer what it was, this table serves nothing from then on, to anyone,
-    /// and the one call that finds it says so in its event. What was opened
-    /// before stays open.
-    pub fn commit(&self, view: View<'_>) -> Looked<Option<Commit>> {
-        let none = Looked {
-            found: None,
-            event: None,
-        };
-        if self.off.load(Ordering::Acquire) {
-            return none;
+    /// Each file is verified: it has the size that the table says, is what its
+    /// name says, and is bound to what its row is. One that was, and has not
+    /// changed since, is not read again. When one is not what it was, this
+    /// table serves nothing from then on, to anyone, and the one call that
+    /// finds it says so. After an error that is [`PASSING`] this call alone
+    /// has nothing.
+    pub fn commit(&self, view: View<'_>) -> (Option<Commit<'_>>, Option<OperatorOnly>) {
+        if !self.is_on() {
+            return (None, None);
         }
         let binding = binding_of(view);
         let rows = &self.lookup.rows;
         let Ok(at) = rows.binary_search_by(|r| r.binding.cmp(&binding)) else {
-            return none;
+            return (None, None);
         };
-        let files = self.lookup.files[rows[at].files.clone()].iter();
-        let opened = files.map(|f| Ok((f.name, open_file(&self.segment, f, &binding)?)));
-        match opened.collect::<Result<_, _>>() {
-            Ok(files) => Looked {
-                found: Some(Commit { files }),
-                event: None,
-            },
-            Err(why) => {
-                let first = !self.off.swap(true, Ordering::AcqRel);
-                Looked {
-                    found: None,
-                    event: first.then_some(OperatorOnly(Event::Off(why))),
-                }
+        let mut files = Vec::new();
+        for n in rows[at].files.clone() {
+            let name = self.lookup.files[n].name;
+            match self.file(n, &binding) {
+                Ok(file) => files.push((name, file)),
+                Err(fault) => return (None, self.failed(&name, fault)),
             }
         }
+        (Some(Commit { table: self, files }), None)
+    }
+
+    /// File `n`, of the row that is bound to `binding`.
+    fn file(&self, n: usize, binding: &[u8; 32]) -> Result<PreparedFile, Fault> {
+        let file = &self.lookup.files[n];
+        let open = Sized::open(&path_of(&self.segment, file), MAX_FILE_BYTES)?;
+        // Held for a moment only: no one waits for another's file to be read.
+        let checked = || self.checked.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = checked().get(&n).cloned();
+        if let Some((_, known)) = known.filter(|(stamp, _)| *stamp == open.stamp()) {
+            return Ok(PreparedFile::known(open, known));
+        }
+        if open.len() != file.bytes {
+            return Err(Fault::Bad("another size".into()));
+        }
+        #[cfg(feature = "test-seams")]
+        self.verified.fetch_add(1, Ordering::Relaxed);
+        let open = PreparedFile::check(open, &file.name)?;
+        if open.binding() != binding {
+            return Err(Fault::Bad("bound to another commit".into()));
+        }
+        checked().insert(n, open.checked());
+        Ok(open)
+    }
+
+    /// What an operator is told of `fault` in the file `name`. Unless it is
+    /// passing it turns the table off, which is told once.
+    fn failed(&self, name: &[u8; 32], fault: Fault) -> Option<OperatorOnly> {
+        let why = match fault {
+            Fault::Io(e) if is_passing(&e) => return Some(told_of(LogKind::Passing, name, e)),
+            Fault::Io(e) => e.to_string(),
+            Fault::Bad(why) => why,
+        };
+        let first = !self.off.swap(true, Ordering::AcqRel);
+        first.then(|| told_of(LogKind::File, name, why))
+    }
+
+    /// How often a file's directory was read and hashed (tests).
+    #[cfg(feature = "test-seams")]
+    pub fn verified_for_test(&self) -> u64 {
+        self.verified.load(Ordering::Relaxed)
     }
 }
 
-/// Open `file` and check all that a table says of it.
-fn open_file(
-    segment: &Segment,
-    file: &TableFile,
-    binding: &[u8; 32],
-) -> Result<PreparedFile, OffReason> {
-    let name = file_name(&file.name);
-    let bad = |why: String| OffReason::File {
-        name: name.clone(),
-        why,
+/// Where `file` is. Reading and writing a table have seen that the base of a
+/// base is not asked for.
+fn path_of(segment: &Segment, file: &TableFile) -> PathBuf {
+    let dir = segment.dir_of(file.linked).unwrap_or(&segment.dir);
+    dir.join(file_name(&file.name))
+}
+
+/// What the rows of the table of `segment` were made from, a line for each in
+/// their order: for operators only. The files that the table names are not
+/// looked at. An error is why the table is off.
+pub fn produced(segment: &Segment) -> Result<OperatorOnly, OperatorOnly> {
+    let (lookup, file, at) = read(segment)?;
+    // `read` has seen that the rows can have so much.
+    let mut bytes = vec![0; (at.end - at.start) as usize];
+    file.read(&mut bytes, at.start)?;
+    let rows = decode_produced(&bytes, lookup.rows.len());
+    let rows = rows.ok_or_else(|| table_is("operator section"))?;
+    let hex = |b: &[u8; 32]| blake3::Hash::from_bytes(*b).to_hex();
+    let line = |row: &Produced| {
+        let indexes = row.indexes.iter();
+        let indexes = indexes.map(|(sha, root)| format!(" index {} root {}", hex(sha), hex(root)));
+        format!(
+            "manifest {}{}",
+            hex(&row.manifest),
+            indexes.collect::<String>()
+        )
     };
-    let dir = segment.dir_of(file.linked);
-    let dir = dir.ok_or_else(|| bad("in the base of a base".into()))?;
-    let open = PreparedFile::open(&dir.join(&name), &file.name).map_err(|e| bad(e.to_string()))?;
-    if open.len() != file.bytes {
-        return Err(bad("another size".into()));
-    }
-    if open.binding() != binding {
-        return Err(bad("bound to another commit".into()));
-    }
-    Ok(open)
-}
-
-/// What the rows of the table of `segment` were made from, in their order: for
-/// operators only. The files that the table names are not looked at.
-pub fn produced(segment: &Segment) -> Result<OperatorOnly<Vec<Produced>>, OperatorOnly<OffReason>> {
-    let all = read(segment).and_then(|(lookup, file, at)| {
-        // The file is under its cap.
-        let mut bytes = vec![0; (at.end - at.start) as usize];
-        file.read(&mut bytes, at.start)?;
-        let decoded = decode_produced(&bytes, lookup.rows.len());
-        decoded.ok_or_else(|| table_is("operator section"))
-    });
-    all.map(OperatorOnly).map_err(OperatorOnly)
+    let lines: Vec<String> = rows.iter().map(line).collect();
+    Ok(told(LogKind::Produced, lines.join("\n")))
 }
 
 fn decode_produced(mut bytes: &[u8], rows: usize) -> Option<Vec<Produced>> {
     let mut take = |n: usize| bytes.split_off(..n);
     let mut out = Vec::new();
     for _ in 0..rows {
-        let fixed = take(36)?;
+        let fixed = take(ROW_FIXED)?;
         let mut indexes = Vec::new();
         for _ in 0..u32_at(fixed, 32) {
-            let index = take(36)?;
-            let root = take(u32_at(index, 32) as usize)?;
-            indexes.push((hash_at(index, 0), String::from_utf8(root.to_vec()).ok()?));
+            let index = take(INDEX_LEN)?;
+            indexes.push((hash_at(index, 0), hash_at(index, 32)));
         }
         out.push(Produced {
             manifest: hash_at(fixed, 0),
@@ -774,18 +1019,19 @@ fn decode_produced(mut bytes: &[u8], rows: usize) -> Option<Vec<Produced>> {
 // ------------------------------------------------------------------ lookup
 
 /// The open prepared files of one commit. `Debug` shows nothing of them.
-pub struct Commit {
+pub struct Commit<'t> {
+    table: &'t Table,
     /// Each with its name-hash; never empty.
     files: Vec<([u8; 32], PreparedFile)>,
 }
 
-impl fmt::Debug for Commit {
+impl fmt::Debug for Commit<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Commit").finish_non_exhaustive()
     }
 }
 
-impl Commit {
+impl Commit<'_> {
     fn file(&self, n: usize) -> &PreparedFile {
         &self.files[n].1
     }
@@ -793,16 +1039,28 @@ impl Commit {
 
 /// Several files say what several indexes in one [`Prepared`](super::Prepared)
 /// do. An error is with the number of its file.
-impl Source for Commit {
+impl Source for Commit<'_> {
     type Error = (usize, RecordError);
     /// The number of its file, and the list.
-    type List<'a> = (usize, PlaceList);
+    type List<'a>
+        = (usize, PlaceList)
+    where
+        Self: 'a;
 
     fn is_of(&self, view: View<'_>) -> bool {
         self.files.iter().all(|(_, f)| f.is_of(view))
     }
 
-    fn said(&self, path: &str, range: &Range<usize>) -> Result<Said<Self::List<'_>>, Self::Error> {
+    fn said(
+        &self,
+        path: &str,
+        range: &Range<usize>,
+    ) -> Result<Said<(usize, PlaceList)>, Self::Error> {
+        // Said by the files' directories, before any record is read: what one
+        // dropped, no other can answer for.
+        if self.files.iter().any(|(_, f)| f.dropped(path)) {
+            return Ok(Said::dropped());
+        }
         let mut all = Said::default();
         for (n, (_, file)) in self.files.iter().enumerate() {
             let said = file.said(path, range).map_err(|e| (n, e))?;
@@ -812,22 +1070,25 @@ impl Source for Commit {
         Ok(all)
     }
 
-    fn too_many(&self, (n, list): &Self::List<'_>) -> bool {
+    fn too_many(&self, (n, list): &(usize, PlaceList)) -> bool {
         self.file(*n).too_many(list)
     }
 
-    fn same(&self, a: &Self::List<'_>, b: &Self::List<'_>) -> Result<bool, Self::Error> {
+    fn same(&self, a: &(usize, PlaceList), b: &(usize, PlaceList)) -> Result<bool, Self::Error> {
         let file = self.file(a.0);
-        let same = match a.0 == b.0 {
-            true => file.same(&a.1, &b.1),
-            false => file.same_places(&a.1, self.file(b.0), &b.1),
-        };
-        same.map_err(|e| (a.0, e))
+        if a.0 == b.0 {
+            return file.same(&a.1, &b.1).map_err(|e| (a.0, e));
+        }
+        let same = file.same_places(&a.1, self.file(b.0), &b.1);
+        same.map_err(|(side, e)| match side {
+            Side::Own => (a.0, e),
+            Side::Other => (b.0, e),
+        })
     }
 
     fn all(
         &self,
-        (n, list): &Self::List<'_>,
+        (n, list): &(usize, PlaceList),
         ok: &mut dyn FnMut(&str, &BlobKey, Range<usize>) -> bool,
     ) -> Result<bool, Self::Error> {
         self.file(*n).all(list, ok).map_err(|e| (*n, e))
@@ -835,19 +1096,79 @@ impl Source for Commit {
 }
 
 /// As [`super::lookup`], from the prepared files that a table gave for a
-/// commit, by the same deciding function. `view` is checked again.
+/// commit, by the same deciding function. `view` is checked again. The second
+/// is for the operator's log only.
 ///
-/// A record that cannot be used is [`Label::None`] and an event: the answer
-/// does not say which of the two it was.
-pub fn lookup(commit: &Commit, view: View<'_>, path: &str, range: Range<usize>) -> Looked<Label> {
-    match decide(commit, view, path, range) {
-        Ok(found) => Looked { found, event: None },
-        Err((n, e)) => Looked {
-            found: Label::None,
-            event: Some(OperatorOnly(Event::Record {
-                name: file_name(&commit.files[n].0),
-                why: e.to_string(),
-            })),
-        },
+/// A record that cannot be used is [`Label::None`]: the answer does not say
+/// that it is for another reason than any other. A file that can no longer be
+/// read turns the table off, as in [`Table::commit`], and once the table is
+/// off there is no label.
+pub fn lookup(
+    commit: &Commit<'_>,
+    view: View<'_>,
+    path: &str,
+    range: Range<usize>,
+) -> (Label, Option<OperatorOnly>) {
+    if !commit.table.is_on() {
+        return (Label::None, None);
+    }
+    let (n, e) = match decide(commit, view, path, range) {
+        Ok(label) => return (label, None),
+        Err(e) => e,
+    };
+    let name = &commit.files[n].0;
+    let event = match e {
+        RecordError::Bad => Some(told_of(LogKind::Record, name, e)),
+        RecordError::Io(e) => commit.table.failed(name, Fault::Io(e)),
+    };
+    (Label::None, event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_error_that_says_nothing_of_the_file_is_passing() {
+        let error = io::Error::from_raw_os_error;
+        for n in PASSING {
+            assert!(is_passing(&error(n)), "{n}");
+        }
+        for n in [
+            libc::ENOENT,
+            libc::EIO,
+            libc::EACCES,
+            libc::ESTALE,
+            libc::ELOOP,
+            libc::ENOSPC,
+        ] {
+            assert!(!is_passing(&error(n)), "{n}");
+        }
+        assert!(!is_passing(&ErrorKind::UnexpectedEof.into()));
+    }
+
+    /// While a record is read, too: a hard error turns the table off and is
+    /// told once, a passing one every time.
+    #[test]
+    fn a_hard_error_turns_a_table_off_and_a_passing_one_does_not() {
+        let table = Table {
+            segment: Segment::base(Path::new("none")),
+            lookup: Lookup {
+                rows: Vec::new(),
+                files: Vec::new(),
+            },
+            off: AtomicBool::new(false),
+            checked: Mutex::default(),
+            #[cfg(feature = "test-seams")]
+            verified: Default::default(),
+        };
+        let fails = |n| {
+            let event = table.failed(&[1; 32], Fault::Io(io::Error::from_raw_os_error(n)));
+            event.map(|e| (e.for_log().kind, table.is_on()))
+        };
+        assert_eq!(fails(libc::EMFILE), Some((LogKind::Passing, true)));
+        assert_eq!(fails(libc::EMFILE), Some((LogKind::Passing, true)));
+        assert_eq!(fails(libc::EIO), Some((LogKind::File, false)));
+        assert_eq!(fails(libc::EIO), None);
     }
 }
