@@ -956,7 +956,10 @@ fn kill_everywhere(verb: &str, before: &dyn Fn(&str) -> Fx) {
             assert_eq!(fx.labels(), new, "{what}");
         }
         // The next run is not in the way of what is left, and leaves nothing.
-        whole(run(&fx, verb));
+        // In a process of its own, as a restart is: a git that another thread
+        // of this one starts holds the staging directory for a moment.
+        let out = child(&fx, verb, (TEST_COUNT_FAULTS_ENV, "1"));
+        assert!(out.status.success(), "{what}: {out:?}");
         assert_eq!(fx.labels(), new, "{what}");
         assert_eq!(fx.staging(), None, "{what}");
         let rec = read_record(&fx.dir).unwrap().unwrap();
