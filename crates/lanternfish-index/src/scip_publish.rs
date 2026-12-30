@@ -106,6 +106,23 @@
 //! Links go with their segment. All of it is regular files of the exact names
 //! above, and the staging directory itself when it is empty.
 //!
+//! # Letter case
+//!
+//! On a file system that takes `AB` and `ab` for one name, a file that is
+//! listed with uppercase hex answers to the lowercase name that is asked for.
+//!
+//! - **What is removed from the staging directory is decided by the name as
+//!   the directory lists it**, also when it was found by asking for its name.
+//!   One of another letter case is not ours and stays.
+//! - **What is opened by its name is safe whatever name it is listed by.** It is
+//!   verified against the hash that the row has, before the row names it. The
+//!   stamps of the files that need not be read again are in this process's
+//!   memory only, and a file gets there only when this process has verified
+//!   it. A stamp has the file's device, inode, size and times, so another file
+//!   that answers to the name has another stamp and is verified itself. After
+//!   links were made or removed a known stamp is renewed only for the same
+//!   device, inode, size and time of the last write: see the cost, below.
+//!
 //! # The lock
 //!
 //! Staging holds a lock on the staging directory and not the writer lock, so
@@ -799,7 +816,9 @@ fn name_of(path: &Path) -> String {
 }
 
 /// Remove `files` and what killed writers left from the staging directory of
-/// `dir`, and the directory if nothing is left. Of a file that comes with a
+/// `dir`, and the directory if nothing is left. Only what the directory lists
+/// by the very name: where letter case does not count, a path also finds a file
+/// of another name, and that is not ours. Of a file that comes with a
 /// stamp only the very one: another may have been staged under its name since.
 /// Those that were removed; none when another has the directory for longer than
 /// `wait`, and nothing was.
@@ -822,6 +841,8 @@ fn remove_staged(
         }
     };
     let left = staged_in(dir, true)?.into_iter().map(|path| (path, None));
+    let listed: HashSet<PathBuf> = staged_in(dir, false)?.into_iter().collect();
+    let files = files.into_iter().filter(|(path, _)| listed.contains(path));
     for (path, stamp) in left.chain(files) {
         let is_it = |stamp: Stamp| stamp_at(&path).is_some_and(|s| s.is_but_for_links(&stamp));
         if !stamp.is_none_or(is_it) {
