@@ -257,13 +257,48 @@ impl fmt::Debug for OperatorOnly {
 ///
 /// ```compile_fail,E0451
 /// use lanternfish_index::scip::table::{LogKind, LogRecord};
-/// let made = LogRecord { kind: LogKind::File, file: None, text: String::new() };
+/// let made = LogRecord { kind: LogKind::File, file: None, text: String::new(), lines: vec![] };
 /// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct LogRecord {
     pub kind: LogKind,
     file: Option<String>,
     text: String,
+    lines: Vec<LogLine>,
+}
+
+/// What a [`LogRecord`] says of one commit, in parts. Like the record it has no `Display` and no `Serialize`, and `Debug` shows
+/// nothing.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LogLine {
+    pub repo: String,
+    pub commit: String,
+    /// The index files that the reason is about, by name; none when it is about
+    /// all or no one of them.
+    pub indexes: Vec<String>,
+    pub why: String,
+}
+
+impl LogLine {
+    pub(super) fn new(repo: &str, commit: &str, why: impl fmt::Display) -> LogLine {
+        LogLine {
+            repo: repo.to_string(),
+            commit: commit.to_string(),
+            indexes: Vec::new(),
+            why: why.to_string(),
+        }
+    }
+
+    /// Quoted: a name is no line of the log.
+    fn text(&self) -> String {
+        format!("{:?} at {:?}: {}", self.repo, self.commit, self.why)
+    }
+}
+
+impl fmt::Debug for LogLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LogLine").finish_non_exhaustive()
+    }
 }
 
 impl LogRecord {
@@ -274,6 +309,11 @@ impl LogRecord {
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// What it says of each commit; empty when it is not about commits.
+    pub fn lines(&self) -> &[LogLine] {
+        &self.lines
     }
 }
 
@@ -353,14 +393,38 @@ impl LogKind {
 }
 
 pub(super) fn told(kind: LogKind, text: impl fmt::Display) -> OperatorOnly {
-    let file = None;
-    let text = text.to_string();
-    OperatorOnly(LogRecord { kind, file, text }, false)
+    let record = LogRecord {
+        kind,
+        file: None,
+        text: text.to_string(),
+        lines: Vec::new(),
+    };
+    OperatorOnly(record, false)
+}
+
+/// Of commits, a line for each.
+pub(super) fn told_lines(kind: LogKind, lines: Vec<LogLine>) -> OperatorOnly {
+    let text: Vec<_> = lines.iter().map(LogLine::text).collect();
+    let mut told = told(kind, text.join("\n"));
+    told.0.lines = lines;
+    told
 }
 
 pub(super) fn told_of(kind: LogKind, name: &[u8; 32], text: impl fmt::Display) -> OperatorOnly {
     let mut told = told(kind, text);
     told.0.file = Some(file_name(name));
+    told
+}
+
+/// As [`told_of`], of the prepared file of `row`.
+pub(super) fn told_of_row(
+    kind: LogKind,
+    name: &[u8; 32],
+    row: &Row,
+    text: impl fmt::Display,
+) -> OperatorOnly {
+    let mut told = told_of(kind, name, text);
+    told.0.lines = vec![row.line(&told.0.text)];
     told
 }
 
@@ -738,10 +802,16 @@ impl Row {
         self.binding
     }
 
-    /// A line of the operator's log about it. Quoted: a name is no line of the
-    /// log.
-    pub(super) fn line(&self, what: &str) -> String {
-        format!("{:?} at {:?}: {what}", self.of.0, self.of.1)
+    /// Whether a table would say the same of both, wherever the files are.
+    pub(super) fn is_as(&self, other: &Row) -> bool {
+        self.binding == other.binding
+            && self.produced == other.produced
+            && self.distinct_files() == other.distinct_files()
+    }
+
+    /// A line of the operator's log about it.
+    pub(super) fn line(&self, what: &str) -> LogLine {
+        LogLine::new(&self.of.0, &self.of.1, what)
     }
 
     /// Its files in the order of a table, each once.
@@ -857,11 +927,11 @@ pub(super) fn fit(rows: &[Row]) -> (Vec<(usize, Vec<TableFile>)>, Option<Operato
 
 /// What the operator is told of rows that are not in a table as they were
 /// given, a line for each.
-pub(super) fn left_out(mut lines: Vec<String>) -> Option<OperatorOnly> {
-    lines.sort_unstable();
+pub(super) fn left_out(mut lines: Vec<LogLine>) -> Option<OperatorOnly> {
+    lines.sort_by_cached_key(LogLine::text);
     // A commit that was there more than once is told once.
     lines.dedup();
-    (!lines.is_empty()).then(|| told(LogKind::LeftOut, lines.join("\n")))
+    (!lines.is_empty()).then(|| told_lines(LogKind::LeftOut, lines))
 }
 
 /// Whether the table of `segment` is there, on, and the one that [`write()`]
@@ -1552,7 +1622,33 @@ impl Recorded {
             lookup.unwritten().map_err(fault)?;
             return Ok(None);
         };
-        let files = lookup.files_of(&row).map_err(fault)?;
+        self.taken(&row, (repo.to_string(), commit.to_string()))
+            .map(Some)
+    }
+
+    /// Every row, for an update that is to change none of them. The table does
+    /// not say which commit a row is of.
+    pub(super) fn rows(&self) -> Result<Vec<Row>, OperatorOnly> {
+        let lookup = &self.lookup;
+        let each = (0..lookup.rows).map(|n| {
+            let mut b = [0; ROW_LEN];
+            let at = HEADER_LEN as u64 + n * ROW_LEN as u64;
+            lookup.file.read(&mut b, at)?;
+            let row = ReadRow::decode(n, &b);
+            if !row.is_within(lookup.files) {
+                return Err(unread(changed().text()));
+            }
+            let binding: String = row.binding.iter().map(|b| format!("{b:02x}")).collect();
+            self.taken(&row, ("a row of the table".into(), binding))
+        });
+        each.collect()
+    }
+
+    /// `row`, which is within the table, as it was given to be written.
+    fn taken(&self, row: &ReadRow, of: (String, String)) -> Result<Row, OperatorOnly> {
+        let lookup = &self.lookup;
+        let fault = |e: Fault| unread(e.text());
+        let files = lookup.files_of(row).map_err(fault)?;
         // Where it is linked is said when the row is published.
         let files = files.into_iter().map(|(_, f)| f.at(Linked::Here)).collect();
         let at = self.at[row.number as usize];
@@ -1567,12 +1663,12 @@ impl Recorded {
         };
         // After all was read, so it is of all that was.
         lookup.unwritten().map_err(fault)?;
-        Ok(Some(Row {
-            binding,
-            of: (repo.to_string(), commit.to_string()),
+        Ok(Row {
+            binding: row.binding,
+            of,
             files,
             produced,
-        }))
+        })
     }
 }
 

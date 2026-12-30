@@ -759,6 +759,24 @@ pub(crate) fn publish_and_collect(
     Ok((bytes, gc))
 }
 
+/// [`publish_and_collect`], and what became of the precise data. A failure can
+/// come after `CURRENT` was replaced: then `scip` is published all the same.
+pub(crate) fn publish_with_scip(
+    dir: &Path,
+    expected: Option<u64>,
+    rec: &SnapshotRecord,
+    mode: PublishMode,
+    scip: Run<'_>,
+) -> Result<((u64, GcReport), Published)> {
+    match publish_and_collect(dir, expected, rec, mode) {
+        Ok(done) => Ok((done, scip.finish())),
+        Err(e) => {
+            scip.failed(rec.generation);
+            Err(e)
+        }
+    }
+}
+
 /// Counters of one update.
 #[derive(Debug, Default)]
 struct Counters {
@@ -1597,9 +1615,9 @@ pub fn update_with_scip(
     };
     // The old overlay's files may still be mapped by `snap`: unlinking
     // keeps the mappings valid on Unix. Pinned readers' segments stay.
-    let (written, gc) = publish_and_collect(dir, Some(cur.generation), &rec, PublishMode::Acquire)?;
+    let ((written, gc), published) =
+        publish_with_scip(dir, Some(cur.generation), &rec, PublishMode::Acquire, scip)?;
     bytes_written += written;
-    let published = scip.finish();
 
     let c = &res.c;
     let mut extra = std::collections::BTreeMap::new();
@@ -1743,8 +1761,8 @@ pub fn compact_with_scip(
         overlay: None,
         manifest: Some(write_manifest_copy(dir, generation, manifest)?),
     };
-    let (_, gc) = publish_and_collect(dir, Some(cur.generation), &rec, PublishMode::Acquire)?;
-    let published = scip.finish();
+    let ((_, gc), published) =
+        publish_with_scip(dir, Some(cur.generation), &rec, PublishMode::Acquire, scip)?;
     stats
         .extra
         .insert("generation".into(), serde_json::json!(generation));
@@ -1814,8 +1832,7 @@ pub(crate) fn rebuild_into_segment(
         overlay: None,
         manifest: Some(write_manifest_copy(dir, generation, manifest)?),
     };
-    let (_, gc) = publish_and_collect(dir, Some(cur.generation), &rec, mode)?;
-    let published = scip.finish();
+    let ((_, gc), published) = publish_with_scip(dir, Some(cur.generation), &rec, mode, scip)?;
     for (k, v) in [
         ("generation", serde_json::json!(generation)),
         ("garbage_removed_before", serde_json::json!(removed.removed)),

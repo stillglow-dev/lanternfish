@@ -20,9 +20,10 @@ use lanternfish_index::SpikeEngine;
 use lanternfish_index::limits::BuildOpts;
 use lanternfish_index::nav::{self, NavBuild};
 use lanternfish_index::scip::prepared::{bytes_written_for_test, file_name, files_read_for_test};
+use lanternfish_index::scip::preparer::Eligible;
 use lanternfish_index::scip::publish::{
-    Expected, Published, Publisher, Request, STAGING_DIR, StageError, Staged, at_begin_for_test,
-    pauses_for_test,
+    Expected, Published, Publisher, Request, STAGING_DIR, StageError, Staged, Wants,
+    at_begin_for_test, pauses_for_test,
 };
 use lanternfish_index::scip::table::{
     self, LogKind, LogRecord, Opened, Produced, Recorded, TABLE_FILE, Table,
@@ -1671,4 +1672,169 @@ fn the_debug_text_of_a_request_does_not_depend_on_its_commits() {
     whole(fx.index(2, &publisher, &staged));
     assert_eq!(format!("{publisher:?}"), before);
     assert_eq!(before, "Publisher { links: On, .. }");
+}
+
+// ------------------------------------------------------- updates in between
+
+impl Fx {
+    /// Commit `n`, as whoever decides what is eligible names it.
+    fn eligible(&self, n: usize) -> Eligible {
+        Eligible {
+            repo: REPO.into(),
+            commit: self.commits[n].0.clone(),
+            listing: *tree().listing.identity(),
+            ref_name: "refs/heads/main".into(),
+        }
+    }
+}
+
+/// What is published after `CURRENT` was replaced is published, whatever fails
+/// then: the request before it could bring back what it withdrew.
+#[test]
+fn a_publish_that_fails_after_current_was_replaced_refuses_older_requests() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let staged = fx.staged(&publisher, &[0, 1]);
+    whole(fx.index(2, &publisher, &[]));
+    whole(fx.update(2, &publisher, &staged));
+    let older = ask(&publisher, &staged);
+    // The overlay that is replaced cannot be collected: a directory has the
+    // place of its lock.
+    let overlay = fx.serving();
+    let overlay = overlay.file_name().unwrap().to_str().unwrap();
+    let lock = fx.dir.join("pins").join(format!("{overlay}.lock"));
+    let _ = fs::remove_file(&lock);
+    fs::create_dir_all(&lock).unwrap();
+    let before = read_record(&fx.dir).unwrap().unwrap().generation;
+    let (m, opts) = (fx.manifest(2), BuildOpts::default());
+    let newer = Some(ask(&publisher, &staged[1..]));
+    let made = update_with_scip(&fx.dir, &m, &SkipRules::LEGACY_D2, &opts, None, newer);
+    assert!(made.is_err());
+    assert!(read_record(&fx.dir).unwrap().unwrap().generation > before);
+    assert_eq!(fx.labels(), [false, true, false]);
+    fs::remove_dir(&lock).unwrap();
+
+    let (events, repair) = told(fx.update_with(2, Some(older)).1);
+    assert_eq!((events.len(), repair), (1, None));
+    assert_eq!(events[0].kind, LogKind::LeftOut);
+    assert_eq!(fx.labels(), [false, true, false]);
+}
+
+/// And one that fails before it does not count.
+#[test]
+fn a_publish_that_fails_before_current_is_replaced_refuses_nothing() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let staged = fx.staged(&publisher, &[0, 1]);
+    whole(fx.index(2, &publisher, &staged[..1]));
+    let older = ask(&publisher, &staged);
+    // The manifest's copy cannot be written.
+    let copies = fx.dir.join("manifests");
+    let away = fx.root.join("away");
+    fs::rename(&copies, &away).unwrap();
+    fs::write(&copies, b"").unwrap();
+    let (m, opts) = (fx.manifest(2), BuildOpts::default());
+    let newer = Some(ask(&publisher, &staged[1..]));
+    let made = update_with_scip(&fx.dir, &m, &SkipRules::LEGACY_D2, &opts, None, newer);
+    assert!(made.is_err());
+    fs::remove_file(&copies).unwrap();
+    fs::rename(&away, &copies).unwrap();
+    whole(fx.update_with(2, Some(older)).1);
+    assert_eq!(fx.labels(), [true, true, false]);
+}
+
+/// By this process, by one that has just started, and by each way to write a
+/// segment. Nothing that is staged is touched, and a request that waits is not
+/// refused after it.
+#[test]
+fn an_update_for_another_reason_carries_the_rows_over() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let staged = fx.staged(&publisher, &[0, 1]);
+    whole(fx.index(3, &publisher, &staged));
+    let third = fx.stage(&publisher, 2);
+    let waits = ask(&publisher, &[staged.clone(), vec![third]].concat());
+    whole(fx.update_with(2, Some(publisher.carry_over())).1);
+    assert_eq!(fx.labels(), [true, true, false]);
+    whole(fx.compact_with(2, Some(publisher.carry_over())).1);
+    assert_eq!(fx.labels(), [true, true, false]);
+    assert_eq!(fx.staging().map(|s| s.len()), Some(1));
+    whole(fx.update_with(3, Some(waits)).1);
+    assert_eq!(fx.labels(), [true; 3]);
+
+    let publisher = start(&fx.dir);
+    let gone = [fx.eligible(0)];
+    whole(fx.update_with(3, Some(publisher.carry_over())).1);
+    assert_eq!(fx.labels(), [true; 3]);
+    whole(
+        fx.update_with(3, Some(publisher.carry_over().without(&gone)))
+            .1,
+    );
+    assert_eq!(fx.labels(), [false, true, true]);
+    // It stays gone.
+    whole(fx.compact_with(3, Some(publisher.carry_over())).1);
+    assert_eq!(fx.labels(), [false, true, true]);
+    // Without a table there is nothing to carry over, and nothing is wrong.
+    whole(fx.update_with(3, None).1);
+    whole(fx.update_with(3, Some(start(&fx.dir).carry_over())).1);
+    assert_eq!(fx.labels(), [false; 3]);
+}
+
+/// Precise data is off then, and a repair is asked for. A process that has
+/// published before knows the rows itself.
+#[test]
+fn an_unreadable_table_does_not_fail_an_update() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let staged = fx.staged(&publisher, &[0]);
+    let spoil = || {
+        let table = fx.serving().join(TABLE_FILE);
+        let _ = fs::remove_file(&table);
+        symlink(&table, &table).unwrap();
+    };
+    whole(fx.index(1, &publisher, &staged));
+    spoil();
+    whole(fx.update_with(2, Some(publisher.carry_over())).1);
+    assert_eq!(fx.labels(), [true, false, false]);
+    spoil();
+    let (events, repair) = told(fx.update_with(1, Some(start(&fx.dir).carry_over())).1);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, LogKind::ScipNotWritten);
+    assert_eq!(repair, Some(vec![]));
+    assert_eq!(fx.labels(), [false; 3]);
+}
+
+/// Each publish writes a generation, so what changes nothing is not to be
+/// published; and what takes a row away is not to wait.
+#[test]
+fn a_request_says_what_it_would_change() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let staged = fx.staged(&publisher, &[0, 1]);
+    assert_eq!(ask(&publisher, &staged).wants(), Wants::Rows);
+    assert_eq!(ask(&publisher, &[]).wants(), Wants::Nothing);
+    whole(fx.index(3, &publisher, &staged));
+    assert_eq!(ask(&publisher, &staged).wants(), Wants::Nothing);
+    assert_eq!(ask(&publisher, &staged[1..]).wants(), Wants::Removal);
+    let gone = [fx.eligible(0)];
+    assert_eq!(
+        ask(&publisher, &staged).without(&gone).wants(),
+        Wants::Removal
+    );
+    let third = fx.stage(&publisher, 2);
+    let all = [staged.clone(), vec![third.clone()]].concat();
+    assert_eq!(ask(&publisher, &all).wants(), Wants::Rows);
+    // One is added and one goes.
+    assert_eq!(ask(&publisher, &all[1..]).wants(), Wants::Removal);
+    let given_up = ask(&publisher, &staged).give_up(&third.expected);
+    assert_eq!(given_up.wants(), Wants::Cleanup);
+
+    let after = start(&fx.dir);
+    assert_eq!(ask(&after, &staged).wants(), Wants::Nothing);
+    let sweeps = ask(&after, &staged).sweep_leftovers();
+    assert_eq!(sweeps.wants(), Wants::Cleanup);
+    // Without links no row could be added.
+    let (off, _) = Publisher::start_linking_with_for_test(&fx.dir, no_links);
+    assert_eq!(ask(&off, &all).wants(), Wants::Nothing);
+    assert_eq!(ask(&off, &all[1..]).wants(), Wants::Removal);
 }

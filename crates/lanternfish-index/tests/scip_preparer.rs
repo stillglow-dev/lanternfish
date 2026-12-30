@@ -1506,3 +1506,37 @@ fn the_debug_text_of_a_pass_does_not_depend_on_its_commits() {
     assert_eq!(none, "StorePreparer { .. } Pass { .. }");
     assert_eq!(format!("{:?}", eligible[0]), "Eligible { .. }");
 }
+
+/// While a read hangs and no time passes. The read never comes back, and
+/// nothing is read after it; what was staged stays for the next start.
+#[test]
+fn a_pass_that_is_to_stop_ends_while_a_read_hangs() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let all = [(0, 0), (1, 0)];
+    for at in all {
+        fx.file(at, "tool");
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let hung = Arc::new(Mutex::new(()));
+    let held = hung.lock().unwrap();
+    let reads = Arc::new(AtomicU64::new(0));
+    let mut preparer = fx.preparer(&publisher);
+    preparer.stop_when(stop.clone());
+    let (now, count, stops, hangs) = (Instant::now(), reads.clone(), stop, hung.clone());
+    preparer.set_reading_for_test(
+        move || now,
+        move || {
+            // The store, a manifest and its index; then the next manifest.
+            if count.fetch_add(1, Ordering::SeqCst) == 3 {
+                stops.store(true, Ordering::SeqCst);
+                drop(hangs.lock().unwrap());
+            }
+        },
+    );
+    drop(preparer.pass(&fx.eligible(&all), &mut fx.files()));
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    drop(preparer.pass(&fx.eligible(&all), &mut fx.files()));
+    assert_eq!((reads.load(Ordering::SeqCst), staged(&fx)), (4, 1));
+    drop(held);
+}

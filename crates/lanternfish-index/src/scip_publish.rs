@@ -25,6 +25,14 @@
 //!   newer may have withdrawn what it asks for, and has rows that it lacks. The
 //!   segment is published with the rows of the newer one, nothing is given up or
 //!   swept, and the operator is told ([`LogKind::LeftOut`]).
+//! - **An update for another reason carries the rows over**
+//!   ([`Publisher::carry_over`]). They are those of the newest request that was
+//!   published, else, in a process that has published none yet, those of the
+//!   serving table, read under the writer lock. The store is not asked: what it
+//!   has now is for the next request. It is no newer request than those that
+//!   were made, so one that waits is not refused for it.
+//! - **A request counts as published once `CURRENT` names its generation**, also
+//!   when the publish fails after that.
 //! - **The caller makes the request anew from the store for each publish.** A
 //!   [`Staged`] value is good for one, which takes it. After that the commit is
 //!   asked for by its [`Expected`] file, and only as that of what the store has
@@ -180,9 +188,10 @@ use anyhow::Context;
 use super::prepared::{
     EXTENSION, Stamp, Temp, WriteError, Written, is_file_name, temp_in, temp_name,
 };
+use super::preparer::Eligible;
 use super::table::{
-    self, Linked, LogKind, OperatorOnly, Produced, Recorded, Row, Segment, TABLE_FILE, TableFile,
-    told, told_of,
+    self, Linked, LogKind, LogLine, OperatorOnly, Produced, Recorded, Row, Segment, TABLE_FILE,
+    TableFile, told, told_lines, told_of_row,
 };
 use super::{Prepared, View};
 use crate::locks::{PUBLISH_LOCK_PAUSE, PUBLISH_WAIT, PublishMode};
@@ -270,8 +279,9 @@ pub struct Publisher {
     leftovers: Mutex<HashMap<String, Stamp>>,
     /// How many requests were made.
     made: AtomicU64,
-    /// The newest request that was published: its number, and what it asked for.
-    newest: Mutex<(u64, Vec<Asked>)>,
+    /// The newest request that was published: its number, and what it asked for,
+    /// which is none until this process has published something.
+    newest: Mutex<(u64, Option<Vec<Asked>>)>,
 }
 
 impl fmt::Debug for Publisher {
@@ -459,6 +469,25 @@ impl Publisher {
             asked: Vec::new(),
             given_up: HashMap::new(),
             sweep: false,
+            carries: false,
+            gone: HashSet::new(),
+        }
+    }
+
+    /// For an update or a build that is made for another reason than precise
+    /// data, which without a request would drop every row: the rows as they are,
+    /// but for what is [`without`](Request::without). It waits for no one, and
+    /// what cannot be carried over is told and asks for a repair. No request is
+    /// refused because of it.
+    pub fn carry_over(&self) -> Request<'_> {
+        Request {
+            publisher: self,
+            number: 0,
+            asked: Vec::new(),
+            given_up: HashMap::new(),
+            sweep: false,
+            carries: true,
+            gone: HashSet::new(),
         }
     }
 
@@ -512,8 +541,8 @@ impl Publisher {
 
 /// What the operator is told of a commit that was not staged.
 fn not_staged(prepared: &Prepared, why: impl fmt::Display) -> OperatorOnly {
-    let of = (&prepared.repo, &prepared.commit);
-    told(LogKind::Staged, format!("{:?} at {:?}: {why}", of.0, of.1))
+    let line = LogLine::new(&prepared.repo, &prepared.commit, why);
+    told_lines(LogKind::Staged, vec![line])
 }
 
 /// The staging directory, held until this is dropped. Whoever publishes
@@ -596,7 +625,7 @@ impl Staged {
             "{} bytes, {} files without labels, {} steps",
             w.bytes, w.not_stored, w.steps
         );
-        told_of(LogKind::Staged, &w.name, text)
+        told_of_row(LogKind::Staged, &w.name, &self.expected.row, text)
     }
 }
 
@@ -691,6 +720,24 @@ pub struct Request<'a> {
     given_up: HashMap<String, Stamp>,
     /// Leftovers are to be removed.
     sweep: bool,
+    /// The rows are those that are there, and `asked` is empty.
+    carries: bool,
+    /// The bindings of the commits that get no row, whatever is asked.
+    gone: HashSet<[u8; 32]>,
+}
+
+/// What a publish of a [`Request`] would change now ([`Request::wants`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wants {
+    /// Nothing: it is to be dropped.
+    Nothing,
+    /// Only staged files would go.
+    Cleanup,
+    /// There would be rows that are not there, and none would go.
+    Rows,
+    /// A row would go. It is of something that is no longer to be served, so it
+    /// is not to wait.
+    Removal,
 }
 
 impl fmt::Debug for Request<'_> {
@@ -752,6 +799,64 @@ impl Request<'_> {
             }
         }
         self
+    }
+
+    /// These commits get no row, whatever is asked: they are not eligible any
+    /// more since the request was made. Their numbers in the request stay.
+    pub fn without<'e>(mut self, gone: impl IntoIterator<Item = &'e Eligible>) -> Self {
+        self.gone.extend(gone.into_iter().map(Eligible::binding));
+        self
+    }
+
+    /// What its publish would change, by the table that serves now. A publish
+    /// writes a generation, so one that changes nothing is not to be made. Of a
+    /// table that cannot be read it is not known: [`Wants::Rows`].
+    pub fn wants(&self) -> Wants {
+        let publisher = self.publisher;
+        let recorded = match read_record(&publisher.dir) {
+            Ok(None) => Ok(Vec::new()),
+            Ok(Some(rec)) => {
+                let recorded = Recorded::serving(&publisher.dir, &rec);
+                match recorded.and_then(|recorded| recorded.rows()) {
+                    Err(why) if !why.is_unread() => Ok(Vec::new()),
+                    rows => rows.map_err(|_| ()),
+                }
+            }
+            Err(_) => Err(()),
+        };
+        let Ok(recorded) = recorded else {
+            return Wants::Rows;
+        };
+        let all: Vec<Row> = self.asked.iter().map(|a| a.row.clone()).collect();
+        let (fit, _) = table::fit(&all);
+        let kept = fit.into_iter().map(|(n, _)| n);
+        let kept = kept.filter(|n| self.asked[*n].is_current && !self.is_gone(&all[*n]));
+        let kept: HashMap<_, _> = kept.map(|n| (all[n].binding(), &all[n])).collect();
+        let recorded: HashMap<_, _> = recorded.iter().map(|r| (r.binding(), r)).collect();
+        if recorded.keys().any(|binding| !kept.contains_key(binding)) {
+            return Wants::Removal;
+        }
+        let is_there = |(of, row): (_, &&Row)| recorded.get(of).is_some_and(|r| r.is_as(row));
+        // Without links no row can be added.
+        let is_off = *lock(&publisher.links) == Links::Off;
+        if !is_off && !kept.iter().all(is_there) {
+            return Wants::Rows;
+        }
+        let sweeps = self.sweep && !lock(&publisher.leftovers).is_empty();
+        match sweeps || !self.given_up.is_empty() || !lock(&publisher.pending).is_empty() {
+            true => Wants::Cleanup,
+            false => Wants::Nothing,
+        }
+    }
+
+    fn is_gone(&self, row: &Row) -> bool {
+        self.gone.contains(&row.binding())
+    }
+
+    /// What is asked for but for the commits that are gone.
+    fn leave_out_gone(&self) -> Vec<Asked> {
+        let asked = self.asked.iter().filter(|a| !self.is_gone(&a.row));
+        asked.cloned().collect()
     }
 
     /// Once this is published, remove what ended processes left in the staging
@@ -1060,6 +1165,8 @@ pub(crate) struct Run<'a> {
     /// The request's number and what it asks for, until it is published; none
     /// when it was refused.
     newest: Option<(u64, Vec<Asked>)>,
+    /// The rows were those that are there: no one knows them by a number.
+    carries: bool,
 }
 
 /// Why a file is not where a table could name it.
@@ -1099,39 +1206,49 @@ impl<'a> Run<'a> {
             repair: false,
             stage_again: Vec::new(),
             newest: None,
+            carries: false,
         };
         let Some(mut request) = request else {
             return run;
         };
         // No other publish can come between: the writer lock is held.
-        let (newest, asked) = &*lock(&request.publisher.newest);
-        if request.number < *newest {
+        let (newest, asked) = lock(&request.publisher.newest).clone();
+        if request.carries {
+            // A pass may have the staging directory for as long as it likes.
+            run.wait = Duration::ZERO;
+            run.carries = true;
+            request.asked = asked.unwrap_or_else(|| run.served());
+            request.asked = request.leave_out_gone();
+            run.newest = Some((newest, request.asked.clone()));
+        } else if request.number < newest {
             let why = "a request older than the one that is published: its rows are kept";
             run.events.push(told(LogKind::LeftOut, why));
-            request.asked = asked.clone();
+            request.asked = asked.unwrap_or_default();
             request.given_up.clear();
             request.sweep = false;
         } else {
-            run.newest = Some((request.number, request.asked.clone()));
+            run.newest = Some((request.number, request.leave_out_gone()));
         }
         run.publisher = Some(request.publisher);
-        run.given_up = request.given_up;
+        run.given_up = std::mem::take(&mut request.given_up);
         run.sweep = request.sweep;
-        for asked in &request.asked {
+        for asked in request.asked.iter().filter(|a| !request.is_gone(&a.row)) {
             let names = match asked.is_current {
                 true => &mut run.asked,
                 false => &mut run.outdated,
             };
             names.extend(asked.row.distinct_files().iter().map(TableFile::file_name));
         }
-        lock(&request.publisher.leftovers).retain(|name, _| !run.asked.contains(name));
+        if !run.carries {
+            lock(&request.publisher.leftovers).retain(|name, _| !run.asked.contains(name));
+        }
         if request.asked.is_empty() {
             return run;
         }
         let (links, event) = request.publisher.probed(run.wait);
         run.events.extend(event);
         if links != Links::Off {
-            run.ask(&request.asked);
+            run.ask(&request);
         }
         if links == Links::Unknown {
             run.repair = true;
@@ -1140,13 +1257,40 @@ impl<'a> Run<'a> {
         run
     }
 
+    /// What the table that is replaced has. When that is not to be found out
+    /// precise data is off, and a repair is asked for.
+    fn served(&mut self) -> Vec<Asked> {
+        let rows = match read_record(self.dir) {
+            Ok(None) => return Vec::new(),
+            Ok(Some(rec)) => Recorded::serving(self.dir, &rec).and_then(|recorded| recorded.rows()),
+            Err(e) => Err(not_written(format!("{e:#}"))),
+        };
+        let as_it_is = |row| Asked {
+            row,
+            is_current: true,
+        };
+        match rows {
+            Ok(rows) => rows.into_iter().map(as_it_is).collect(),
+            Err(why) => {
+                let why = why.for_log();
+                if why.kind != LogKind::NoTable {
+                    let why = format!("the rows are not carried over: {}", why.text());
+                    self.events.push(not_written(why));
+                    self.repair = true;
+                }
+                Vec::new()
+            }
+        }
+    }
+
     /// Take the rows that a table can have.
-    fn ask(&mut self, asked: &[Asked]) {
+    fn ask(&mut self, request: &Request<'_>) {
+        let asked = &request.asked;
         let all: Vec<Row> = asked.iter().map(|a| a.row.clone()).collect();
         let (fit, left_out) = table::fit(&all);
         self.events.extend(left_out);
         let mut lines = Vec::new();
-        for (n, _) in fit {
+        for (n, _) in fit.into_iter().filter(|(n, _)| !request.is_gone(&all[*n])) {
             if asked[n].is_current {
                 self.rows.push((n, all[n].clone()));
                 continue;
@@ -1401,13 +1545,11 @@ impl<'a> Run<'a> {
         }
         self.stage_again.sort_unstable();
         let is_refused = self.publisher.is_some() && self.newest.is_none();
-        if is_refused {
+        if is_refused || self.carries {
             // They are numbers of another request's commits.
             self.stage_again.clear();
         }
-        if let (Some(publisher), Some(newest)) = (self.publisher, self.newest) {
-            *lock(&publisher.newest) = newest;
-        }
+        self.is_published();
         Published {
             events: self.events,
             repair: self.repair.then_some(Repair {
@@ -1415,6 +1557,23 @@ impl<'a> Run<'a> {
             }),
             is_cleared,
             is_refused,
+        }
+    }
+
+    /// The publish has failed. If `CURRENT` names the generation `number` all the
+    /// same, or cannot be read, the request is the newest that was published: an
+    /// older one could bring back what it withdrew.
+    pub(crate) fn failed(mut self, number: u64) {
+        let is_before = matches!(read_record(self.dir), Ok(rec)
+            if rec.as_ref().map(|rec| rec.generation) != Some(number));
+        if !is_before {
+            self.is_published();
+        }
+    }
+
+    fn is_published(&mut self) {
+        if let (Some(publisher), Some((number, asked))) = (self.publisher, self.newest.take()) {
+            *lock(&publisher.newest) = (number, Some(asked));
         }
     }
 

@@ -116,10 +116,16 @@
 //!   once**, or drop it. Hand what a publish came to back with the request's id
 //!   ([`StorePreparer::after_publish`]) before a request that was made later is
 //!   published. A pass can begin before that. Once a pass has given its request,
-//!   no publish of an older one is to begin: the newer does not know of the rows
-//!   that it would add. The [`Publisher`] refuses an older one only once a newer
+//!   no publish of an older one is to begin, **nor is one that began before to
+//!   be still running when the pass returns**: the newer does not know of the rows
+//!   that it would add. Whoever begins a pass only when no publish of a request
+//!   waits or runs keeps all of this. The [`Publisher`] refuses an older one only once a newer
 //!   one is published; what it publishes then has the newer one's rows. It cannot
 //!   tell when the older one is published first.
+//! - **Drop a request that changes nothing** ([`Request::wants`]): each publish
+//!   writes a generation.
+//! - **Have every other update carry the rows over**
+//!   ([`Publisher::carry_over`]). It may run at any time, also during a pass.
 //!
 //! No writer lock and no publish lock is taken: a publish can run during a pass.
 //! It leaves the staged files that it is done with to the next publish then.
@@ -159,6 +165,7 @@ use std::io::{ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
@@ -166,9 +173,9 @@ use std::time::{Duration, Instant};
 use lanternfish_core::BlobKey;
 use lanternfish_nav::scip_store::{self, DirStore, Found, MARKER, StoreError, Wait};
 
-use super::prepared::hash_fields;
+use super::prepared::{binding, hash_fields};
 use super::publish::{Expected, Published, Publisher, Request, StageError, Staged, Stager};
-use super::table::{LogKind, OperatorOnly, Produced, Recorded, told};
+use super::table::{LogKind, LogLine, OperatorOnly, Produced, Recorded, told, told_lines};
 use super::{Listing, Outcome, PrepareError, Preparer, Refusal, Refused, View};
 use crate::snapshot::{SnapshotRecord, read_record};
 
@@ -225,10 +232,22 @@ impl Eligible {
         }
     }
 
-    /// A line of the operator's log about it. Quoted: a name is no line of the
-    /// log.
-    fn line(&self, what: impl fmt::Display) -> String {
-        format!("{:?} at {:?}: {what}", self.repo, self.commit)
+    /// A line of the operator's log about it.
+    fn line(&self, what: impl fmt::Display) -> LogLine {
+        LogLine::new(&self.repo, &self.commit, what)
+    }
+
+    /// As [`line`](Self::line), about these indexes.
+    fn line_of(&self, what: impl fmt::Display, indexes: &[(String, Refusal)]) -> LogLine {
+        LogLine {
+            indexes: indexes.iter().map(|(name, _)| name.clone()).collect(),
+            ..self.line(what)
+        }
+    }
+
+    /// What names the commit in a table. It says nothing of it.
+    pub(super) fn binding(&self) -> [u8; 32] {
+        binding(&self.repo, &self.commit, &self.listing)
     }
 }
 
@@ -262,6 +281,8 @@ struct Reader {
     jobs: Option<(Sender<Job>, JoinHandle<()>)>,
     /// The threads whose read was given up, and what each reads.
     left: Vec<(Reads, JoinHandle<()>)>,
+    /// Once it is set nothing is read or waited for any more.
+    stop: Arc<AtomicBool>,
     /// Done before each read, on its thread (tests).
     #[cfg(feature = "test-seams")]
     before: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -281,7 +302,7 @@ enum NoRead {
     /// It was not done by its deadline, and is left behind on this thread.
     Late(ThreadId),
     /// It was not begun: those that were left behind are too many, or are of
-    /// the store itself; or there is no thread for it.
+    /// the store itself; or there is no thread for it, or it was to stop.
     Busy,
 }
 
@@ -295,9 +316,14 @@ impl Reader {
             clock: Box::new(Instant::now),
             jobs: None,
             left: Vec::new(),
+            stop: Arc::default(),
             #[cfg(feature = "test-seams")]
             before: None,
         }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
     }
 
     /// What `read` gives, if it does within `wait`. **Every read of the store
@@ -314,7 +340,8 @@ impl Reader {
             Reads::Manifest => self.left.len() < MOST_LEFT,
             Reads::Index => self.left.len() < MOST_LEFT - 1,
         };
-        if !is_free || self.left.iter().any(|(what, _)| *what == Reads::Store) {
+        if self.is_stopped() || !is_free || self.left.iter().any(|(what, _)| *what == Reads::Store)
+        {
             return Err(NoRead::Busy);
         }
         let deadline = (self.clock)() + wait;
@@ -345,7 +372,7 @@ impl Reader {
             let is_late = (self.clock)() >= deadline;
             match next {
                 Ok(value) if !is_late => return Ok(value),
-                Err(RecvTimeoutError::Timeout) if !is_late => got = Ok(()),
+                Err(RecvTimeoutError::Timeout) if !is_late && !self.is_stopped() => got = Ok(()),
                 _ => break,
             }
         }
@@ -617,7 +644,7 @@ struct Run<'p> {
     stager: Option<Stager<'p>>,
     stop: Option<Stop>,
     /// The commits that were not prepared because of that.
-    left: Vec<String>,
+    left: Vec<LogLine>,
     /// The bytes of the indexes whose file did not fit, of those that this pass
     /// has prepared the least.
     unfit: Option<u64>,
@@ -626,7 +653,9 @@ struct Run<'p> {
 
 impl Run<'_> {
     fn not_prepared(&mut self, of: &Eligible, why: impl fmt::Display) {
-        self.events.push(told(LogKind::NotPrepared, of.line(why)));
+        let line = of.line(why);
+        self.events
+            .push(told_lines(LogKind::NotPrepared, vec![line]));
     }
 }
 
@@ -691,6 +720,13 @@ impl<'p> StorePreparer<'p> {
         self.binder = Preparer::with_limits(limits);
     }
 
+    /// Once `stop` is set, a pass ends at its next read of the store, or while it
+    /// waits for one. What it has staged stays, and its request is to be dropped.
+    /// Decoding one index is not interrupted.
+    pub fn stop_when(&mut self, stop: Arc<AtomicBool>) {
+        self.reader.stop = stop;
+    }
+
     /// Take what the publish of the request `id` came to: the commits that it
     /// names to be staged again are prepared again, first, in the next pass.
     /// Those that lost their row and are not named are asked for again by
@@ -746,8 +782,8 @@ impl<'p> StorePreparer<'p> {
         // Whoever publishes needs it from here on.
         run.stager = None;
         if !run.left.is_empty() {
-            let left = run.left.join("\n");
-            run.events.push(told(LogKind::NotPrepared, left));
+            let left = std::mem::take(&mut run.left);
+            run.events.push(told_lines(LogKind::NotPrepared, left));
         }
         if let Err(Down { is_empty: true, .. }) = done {
             // What was not found is gone with all the rest.
@@ -1071,7 +1107,9 @@ impl<'p> StorePreparer<'p> {
         let prepared = match made {
             Ok((Outcome::Prepared(prepared), _)) => prepared,
             Ok((Outcome::Refused(why), _)) => {
-                let why = told(LogKind::NotPrepared, of.line(refused(&why)));
+                let (Refused::Indexes(indexes) | Refused::TooLarge(indexes)) = &why;
+                let line = of.line_of(refused(&why), indexes);
+                let why = told_lines(LogKind::NotPrepared, vec![line]);
                 run.events.push(why.clone());
                 self.refused.insert(key.clone(), (*now.manifest(), why));
                 return Ok(true);
@@ -1092,8 +1130,10 @@ impl<'p> StorePreparer<'p> {
             }
         };
         if !prepared.refused().is_empty() {
-            let why = of.line(format!("without {}", named(prepared.refused())));
-            run.events.push(told(LogKind::NotPrepared, why));
+            let refused = prepared.refused();
+            let line = of.line_of(format!("without {}", named(refused)), refused);
+            run.events
+                .push(told_lines(LogKind::NotPrepared, vec![line]));
         }
         let mut size = 0;
         let mut has_room = |needed: u64| {

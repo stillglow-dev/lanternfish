@@ -431,8 +431,8 @@ impl SpikeEngine {
                 index_dir, generation, manifest,
             )?),
         };
-        update::publish_and_collect(index_dir, None, &rec, locks::PublishMode::CallerHeld)?;
-        let published = scip.finish();
+        let mode = locks::PublishMode::CallerHeld;
+        let (_, published) = update::publish_with_scip(index_dir, None, &rec, mode, scip)?;
         if let Some(pin) = inplace_pin {
             // As GC does: unlink while held (pin files are opened only under
             // the publish lock, which the caller holds exclusive).
