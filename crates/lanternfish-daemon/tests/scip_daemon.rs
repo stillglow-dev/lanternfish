@@ -406,8 +406,18 @@ fn an_empty_directory_and_a_path_with_lock_are_seen() {
 /// The loop of the index role in a thread of its own, over [`indexer`]'s
 /// settings and without a wait for more changes.
 fn index_loop(cfg: &Config, wake: &Arc<Wake>) -> std::thread::JoinHandle<anyhow::Result<()>> {
+    index_loop_above(0, cfg, wake)
+}
+
+/// As [`index_loop`], with a disk floor.
+fn index_loop_above(
+    floor: u64,
+    cfg: &Config,
+    wake: &Arc<Wake>,
+) -> std::thread::JoinHandle<anyhow::Result<()>> {
     let (cfg, wake, mut icfg) = (cfg.clone(), wake.clone(), indexer(cfg).cfg);
     icfg.debounce = Duration::ZERO;
+    icfg.disk_floor_bytes = floor;
     std::thread::spawn(move || index_loop_detached(&cfg, icfg, &wake))
 }
 
@@ -1002,9 +1012,7 @@ fn passes_that_publish_nothing_remember_the_last_commits_only() {
 impl Fx {
     /// From here on the index role finds less free than its floor.
     fn below_the_floor(&mut self) {
-        let mut icfg = self.ix.cfg.clone();
-        icfg.disk_floor_bytes = 1 << 30;
-        self.ix = Indexer::with_free_space(icfg, Box::new(|_| Some((1 << 30) - 1)));
+        self.with_free((1 << 30) - 1);
     }
 }
 
@@ -1049,6 +1057,89 @@ fn a_removal_is_published_below_the_disk_floor() {
     assert_eq!(generation(&fx), before + 1);
     assert!(!fx.has_row(A, &first, &[]));
     assert_eq!(staged(&fx), [""; 0]);
+}
+
+/// Room again for the index role.
+const ROOMY: u64 = u64::MAX;
+
+impl Fx {
+    /// Another index role in the place of this one, with a floor and so many bytes
+    /// free.
+    fn with_free(&mut self, free: u64) {
+        let mut icfg = self.ix.cfg.clone();
+        icfg.disk_floor_bytes = 1 << 30;
+        self.ix = Indexer::with_free_space(icfg, Box::new(move |_| Some(free)));
+    }
+}
+
+/// One repository is withdrawn and another has a file that waits, with a push
+/// that waits too and without. The file is asked for again by the next pass, and
+/// is not made anew.
+#[test]
+fn a_withdrawal_is_not_delayed_by_another_repositorys_addition_below_the_floor() {
+    let _log = log_sink::shared();
+    for with_push in [false] {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let (a, first) = remote(root, "a", &[]);
+        let (b, second) = remote(root, "b", &[]);
+        let (c, third) = remote(root, "c", &[]);
+        let store = root.join("store");
+        file_index(&store, A, &first, "tool");
+        let mut fx = Fx::new(root, &[("a", &a), ("b", &b), ("c", &c)], &scip(root));
+        fx.sync();
+        let publisher = start(&fx.cfg.index_dir());
+        let hand = Hand::new(&publisher);
+        let mut worker = fx.worker(&hand);
+        let mut now = Instant::now();
+        fx.update(&hand);
+        assert!(fx.pass(&mut worker, &hand, now));
+
+        fx.below_the_floor();
+        if with_push {
+            let next = c.commit(Some(&third), &[&[FILES], MORE].concat());
+            c.set_ref("refs/heads/main", &next);
+            fx.sync();
+        }
+        file_index(&store, "plain/b", &second, "other");
+        std::fs::remove_file(filed(&store, A, &first).join("index.json")).unwrap();
+        let before = generation(&fx);
+        // It only adds: nothing is written for it, and it is handed back.
+        now += PASS_EVERY;
+        let (asks, told) = events(|| fx.pass(&mut worker, &hand, now));
+        assert!(asks);
+        let is_refused = |e: &serde_json::Value| e["reason"] == "no update: the disk floor";
+        assert!(told.iter().any(is_refused), "{told:?}");
+        assert_eq!(generation(&fx), before);
+        assert_eq!(staged(&fx).len(), 1);
+
+        now += PASS_EVERY;
+        let (asks, told) = events(|| fx.pass(&mut worker, &hand, now));
+        assert!(asks);
+        assert_eq!(generation(&fx), before + 1);
+        assert!(!fx.has_row(A, &first, &[]));
+        assert!(!fx.has_row("plain/b", &second, &[]));
+        assert_eq!(staged(&fx).len(), 1);
+        let is_left = |e: &serde_json::Value| {
+            e["repository"] == "plain/b" && e["reason"] == "left out: the disk floor"
+        };
+        assert!(told.iter().any(is_left), "{told:?}");
+
+        fx.with_free(ROOMY);
+        let made = fx.update(&hand);
+        assert_eq!(matches!(made, RunOutcome::Published { .. }), with_push);
+        assert!(!fx.has_row("plain/b", &second, &[]));
+        now += PASS_EVERY;
+        let (asks, told) = events(|| fx.pass(&mut worker, &hand, now));
+        assert!(asks);
+        assert!(
+            told.iter().all(|e| e["event"] != "scip_prepared"),
+            "{told:?}"
+        );
+        assert!(fx.has_row("plain/b", &second, &[]));
+        assert!(!fx.has_row(A, &first, &[]));
+        assert_eq!(staged(&fx), [""; 0]);
+    }
 }
 
 /// What an ended daemon has staged, and that nothing asks for.

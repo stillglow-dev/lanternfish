@@ -1689,7 +1689,13 @@ impl Indexer {
             && (!rules_changed || rules_defer.is_some())
         {
             self.last_served = served_of(&m);
-            if let Some(generation) = scip.and_then(|s| self.publish_scip(&m, &run_rules, s)) {
+            let waiting = scip.filter(|scip| scip.waiting().is_some());
+            let made = waiting.and_then(|scip| {
+                let free = (self.free)(&dir);
+                let has_room = free.is_some_and(|f| f >= self.cfg.disk_floor_bytes);
+                self.publish_scip(&m, &run_rules, scip, has_room)
+            });
+            if let Some(generation) = made {
                 return Ok(RunOutcome::Published {
                     generation,
                     kind: RunKind::Updated,
@@ -1994,26 +2000,26 @@ impl Indexer {
         Ok(())
     }
 
-    /// Publish the request that waits, if one does, by an update to `m`, which is
+    /// Publish the request that waits by an update to `m`, which is
     /// what is served. The generation it made; none when none was. It leaves no
     /// mark on the run: a failure of this alone is the worker's to repeat, and
     /// what is wrong with the index the next run that has something to do finds
     /// too. Its time and its overlay say nothing about the next compaction.
     ///
-    /// Below the disk floor a request that would add rows is refused. One that
-    /// only removes is not: it is what makes room, and a row that is withdrawn
-    /// does not wait for that.
+    /// Below the disk floor (`has_room` is false) it is published without the rows
+    /// that it would add. What it removes makes room, and a row that is withdrawn
+    /// does not wait for that. One that would only add, or of which that is not
+    /// known, is refused: it waits still, and [`Hand::run_ended`] hands it back.
     fn publish_scip(
         &mut self,
         m: &Manifest,
         rules: &lanternfish_core::SkipRules,
         scip: &Hand<'_>,
+        has_room: bool,
     ) -> Option<u64> {
-        scip.waiting()?;
         let dir = self.cfg.index_dir.clone();
         let nav = self.cfg.nav.clone().filter(|_| !self.nav_pending);
-        let has_room = (self.free)(&dir).is_some_and(|f| f >= self.cfg.disk_floor_bytes);
-        let made = if has_room || !scip.adds_rows() {
+        let made = if has_room || scip.only_takes_away() {
             self.phase("update");
             self.update(&dir, m, rules, nav.as_ref(), Some(scip))
         } else {

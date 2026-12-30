@@ -1826,8 +1826,15 @@ fn a_request_says_what_it_would_change() {
     assert_eq!(ask(&publisher, &all).wants(), Wants::Rows);
     // One is added and one goes.
     assert_eq!(ask(&publisher, &all[1..]).wants(), Wants::Removal);
-    assert!(ask(&publisher, &all[1..]).adds_rows() && ask(&publisher, &all).adds_rows());
-    assert!(!ask(&publisher, &staged[1..]).adds_rows() && !ask(&publisher, &[]).adds_rows());
+    // Without what it adds: that takes a row away, or is nothing.
+    let left = |all| {
+        let mut request = ask(&publisher, all);
+        assert!(request.leave_out_additions());
+        request.wants()
+    };
+    assert_eq!(left(&all[1..]), Wants::Removal);
+    assert_eq!(left(&all), Wants::Nothing);
+    assert_eq!(left(&staged[1..]), Wants::Removal);
     let given_up = ask(&publisher, &staged).give_up(&third.expected);
     assert_eq!(given_up.wants(), Wants::Cleanup);
 

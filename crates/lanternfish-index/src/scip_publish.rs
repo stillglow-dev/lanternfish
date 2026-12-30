@@ -471,6 +471,7 @@ impl Publisher {
             sweep: false,
             carries: false,
             gone: HashSet::new(),
+            unadded: HashSet::new(),
         }
     }
 
@@ -488,6 +489,7 @@ impl Publisher {
             sweep: false,
             carries: true,
             gone: HashSet::new(),
+            unadded: HashSet::new(),
         }
     }
 
@@ -724,6 +726,8 @@ pub struct Request<'a> {
     carries: bool,
     /// The bindings of the commits that get no row, whatever is asked.
     gone: HashSet<[u8; 32]>,
+    /// The bindings of those that get none for want of room. Their files stay.
+    unadded: HashSet<[u8; 32]>,
 }
 
 /// What a publish of a [`Request`] would change now ([`Request::wants`]).
@@ -826,39 +830,57 @@ impl Request<'_> {
         }
     }
 
-    /// Whether its publish would add a row or change one, whatever else it does:
-    /// then it links files that are not served yet. One that does not only takes
-    /// away. Of a table that cannot be read it is not known: then it would.
-    pub fn adds_rows(&self) -> bool {
-        self.changes().is_none_or(|(_, adds)| adds)
+    /// For a publish without room: leave out each row that the table which serves
+    /// now does not have as it is asked for. What is left only takes away. Of a
+    /// commit whose row would change the old one goes, as it is of something that
+    /// the store no longer has. The files of what is left out stay staged,
+    /// whatever is given up or swept, the operator is told of each such commit,
+    /// and a repair is asked for: the next request asks for them again. False when
+    /// the table cannot be read: then it is not known what would be added, and the
+    /// request is as it was.
+    pub fn leave_out_additions(&mut self) -> bool {
+        let Some(recorded) = self.recorded() else {
+            return false;
+        };
+        let recorded: HashMap<_, _> = recorded.iter().map(|r| (r.binding(), r)).collect();
+        let is_there = |row: &Row| recorded.get(&row.binding()).is_some_and(|r| r.is_as(row));
+        let current = self.asked.iter().filter(|a| a.is_current);
+        for Asked { row, .. } in current.filter(|a| !is_there(&a.row)) {
+            self.unadded.insert(row.binding());
+            for file in row.distinct_files() {
+                self.given_up.remove(&file.file_name());
+            }
+        }
+        true
+    }
+
+    /// The rows of the table that serves now; none when it cannot be read.
+    fn recorded(&self) -> Option<Vec<Row>> {
+        let publisher = self.publisher;
+        let Some(rec) = read_record(&publisher.dir).ok()? else {
+            return Some(Vec::new());
+        };
+        let recorded = Recorded::serving(&publisher.dir, &rec);
+        match recorded.and_then(|recorded| recorded.rows()) {
+            Err(why) if !why.is_unread() => Some(Vec::new()),
+            rows => rows.ok(),
+        }
     }
 
     /// Whether a row would go, and whether one would be added or changed, by the
     /// table that serves now; none when that cannot be read.
     fn changes(&self) -> Option<(bool, bool)> {
-        let publisher = self.publisher;
-        let recorded = match read_record(&publisher.dir) {
-            Ok(None) => Ok(Vec::new()),
-            Ok(Some(rec)) => {
-                let recorded = Recorded::serving(&publisher.dir, &rec);
-                match recorded.and_then(|recorded| recorded.rows()) {
-                    Err(why) if !why.is_unread() => Ok(Vec::new()),
-                    rows => rows.map_err(|_| ()),
-                }
-            }
-            Err(_) => Err(()),
-        };
-        let recorded = recorded.ok()?;
+        let recorded = self.recorded()?;
         let all: Vec<Row> = self.asked.iter().map(|a| a.row.clone()).collect();
         let (fit, _) = table::fit(&all);
         let kept = fit.into_iter().map(|(n, _)| n);
-        let kept = kept.filter(|n| self.asked[*n].is_current && !self.is_gone(&all[*n]));
+        let kept = kept.filter(|n| self.asked[*n].is_current && !self.is_left_out(&all[*n]));
         let kept: HashMap<_, _> = kept.map(|n| (all[n].binding(), &all[n])).collect();
         let recorded: HashMap<_, _> = recorded.iter().map(|r| (r.binding(), r)).collect();
         let goes = recorded.keys().any(|binding| !kept.contains_key(binding));
         let is_there = |(of, row): (_, &&Row)| recorded.get(of).is_some_and(|r| r.is_as(row));
         // Without links no row can be added.
-        let is_off = *lock(&publisher.links) == Links::Off;
+        let is_off = *lock(&self.publisher.links) == Links::Off;
         Some((goes, !is_off && !kept.iter().all(is_there)))
     }
 
@@ -866,9 +888,13 @@ impl Request<'_> {
         self.gone.contains(&row.binding())
     }
 
-    /// What is asked for but for the commits that are gone.
-    fn leave_out_gone(&self) -> Vec<Asked> {
-        let asked = self.asked.iter().filter(|a| !self.is_gone(&a.row));
+    fn is_left_out(&self, row: &Row) -> bool {
+        self.is_gone(row) || self.unadded.contains(&row.binding())
+    }
+
+    /// What is asked for but for the commits that get no row.
+    fn without_left_out(&self) -> Vec<Asked> {
+        let asked = self.asked.iter().filter(|a| !self.is_left_out(&a.row));
         asked.cloned().collect()
     }
 
@@ -1231,7 +1257,7 @@ impl<'a> Run<'a> {
             run.wait = Duration::ZERO;
             run.carries = true;
             request.asked = asked.unwrap_or_else(|| run.served());
-            request.asked = request.leave_out_gone();
+            request.asked = request.without_left_out();
             run.newest = Some((newest, request.asked.clone()));
         } else if request.number < newest {
             let why = "a request older than the one that is published: its rows are kept";
@@ -1240,7 +1266,7 @@ impl<'a> Run<'a> {
             request.given_up.clear();
             request.sweep = false;
         } else {
-            run.newest = Some((request.number, request.leave_out_gone()));
+            run.newest = Some((request.number, request.without_left_out()));
         }
         run.publisher = Some(request.publisher);
         run.given_up = std::mem::take(&mut request.given_up);
@@ -1305,7 +1331,14 @@ impl<'a> Run<'a> {
         let mut lines = Vec::new();
         for (n, _) in fit.into_iter().filter(|(n, _)| !request.is_gone(&all[*n])) {
             if asked[n].is_current {
-                self.rows.push((n, all[n].clone()));
+                match request.unadded.contains(&all[n].binding()) {
+                    // Its files are staged still: it is only to be asked again.
+                    true => {
+                        lines.push(all[n].line("left out: the disk floor"));
+                        self.repair = true;
+                    }
+                    false => self.rows.push((n, all[n].clone())),
+                }
                 continue;
             }
             lines.push(all[n].line("left out: the store has something else by now"));

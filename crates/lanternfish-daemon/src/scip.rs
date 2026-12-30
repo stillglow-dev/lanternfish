@@ -267,10 +267,12 @@ impl<'p> Hand<'p> {
         lock(&self.st).request.as_ref().map(|(id, _)| *id)
     }
 
-    /// Whether the request that waits would add rows ([`Request::adds_rows`]).
-    pub(crate) fn adds_rows(&self) -> bool {
-        let st = lock(&self.st);
-        st.request.as_ref().is_some_and(|(_, r)| r.adds_rows())
+    /// There is no room: have the request that waits add no row
+    /// ([`Request::leave_out_additions`]). Whether it is to be published then.
+    pub(crate) fn only_takes_away(&self) -> bool {
+        let mut st = lock(&self.st);
+        let request = st.request.as_mut().map(|(_, request)| request);
+        request.is_some_and(|r| r.leave_out_additions() && r.wants() != Wants::Nothing)
     }
 
     /// Let `publish` make a generation of `m`, with the request that waits or,
