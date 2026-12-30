@@ -537,6 +537,12 @@ const STOPPING: &str = "the daemon stops";
 /// closed when that commit is done with. **It is held for the reads of one
 /// commit's indexes at most**, each of which has its deadline (a minute, and a
 /// second for each MiB); one that is late ends the commit.
+///
+/// The cost is one open for each commit that is prepared, and none for one whose
+/// file is of what the store has. An open reads the metadata of the whole base:
+/// about 4 ms for an index of 5,000 files and 14 ms for one of 20,000 (a release
+/// build on a Linux virtual machine, with the files in the page cache). One open
+/// for several commits would be held while the store is read for each of them.
 struct Files<'a> {
     dir: &'a std::path::Path,
     open: Option<Generation>,
