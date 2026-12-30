@@ -325,8 +325,14 @@ else
   echo "NOT CHECKED: that a command that hangs is ended (no timeout program here)"
 fi
 echo silent >"$TMP/server"
-WITH="$TMP/no-end:$TMP/python:$WITH" BUDGET=20 run good --lfrg "$TMP/lfrg"
-check "the start of the stand-in server counts too" 2 "^check-agent-plugin: the 20 s for the whole check are spent, in: the start of the stand-in server$"
+# On a slow machine the time can be spent before the server is started. That run
+# says so by naming a command of claude, and the next one gets 60 s more: less
+# than the 99 s that the server is waited for, so the time is what ends the wait.
+for BUDGET in 20 80 140 200 260 320 380 440 500 560; do
+  WITH="$TMP/no-end:$TMP/python:$WITH" START_LIMIT=99 run good --lfrg "$TMP/lfrg"
+  grep "are spent, in: claude " <<<"$out" >/dev/null || break
+done
+check "the start of the stand-in server counts too" 2 "^check-agent-plugin: the $BUDGET s for the whole check are spent, in: the start of the stand-in server$"
 for BUDGET in 0 1000 x; do
   run good
   check "a time of $BUDGET is refused" 2 "AGENT_PLUGIN_CHECK_BUDGET is not a number from 1 to 999$"
