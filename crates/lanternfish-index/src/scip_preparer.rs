@@ -99,6 +99,10 @@
 //!
 //! - **Decide what is eligible.** Nothing here asks who may see what. A commit
 //!   that is not given has no row in what is published, whatever it had.
+//! - **Name a commit that is eligible and that something is wrong with as
+//!   [`Kept`]** ([`StorePreparer::pass_keeping`]). Nothing of it is read from the
+//!   store, and the row that it has stays, without bound, for as long as it is
+//!   named so.
 //! - **Never pass an empty list because of an error.** An empty list withdraws
 //!   every row, and one that is cut short withdraws what it lacks. A caller that
 //!   cannot tell what is eligible leaves the pass out.
@@ -248,6 +252,22 @@ impl Eligible {
     /// What names the commit in a table. It says nothing of it.
     pub(super) fn binding(&self) -> [u8; 32] {
         binding(&self.repo, &self.commit, &self.listing)
+    }
+}
+
+/// A served commit that is not looked at, as something is wrong with it by the
+/// caller's word, and whose row stays as it is. `Debug` shows nothing of it.
+#[derive(Clone)]
+pub struct Kept {
+    /// With the listing that the commit's row is of: a row is found by it alone.
+    pub of: Eligible,
+    /// What the operator is told.
+    pub why: String,
+}
+
+impl fmt::Debug for Kept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Kept").finish_non_exhaustive()
     }
 }
 
@@ -642,6 +662,8 @@ struct Run<'p> {
     /// What the store said of the commits so far. Not of one that was not
     /// reached, or of which no valid manifest was read.
     known: HashMap<Key, Known>,
+    /// What it has for the commits that are only kept.
+    kept: Vec<(Key, Expected)>,
     /// The commits of which the operator was told why they are not known.
     not_known: HashSet<Key>,
     staged: HashMap<Key, Staged>,
@@ -775,6 +797,17 @@ impl<'p> StorePreparer<'p> {
     /// make the request of the next publish. It never fails: what went wrong is
     /// in [`Pass::events`].
     pub fn pass<S: Served>(&mut self, eligible: &[Eligible], served: &mut S) -> Pass<'p> {
+        self.pass_keeping(eligible, &[], served)
+    }
+
+    /// As [`pass`](Self::pass), and the `kept` commits, none of which is among the
+    /// `eligible` ones, keep the rows that they have.
+    pub fn pass_keeping<S: Served>(
+        &mut self,
+        eligible: &[Eligible],
+        kept: &[Kept],
+        served: &mut S,
+    ) -> Pass<'p> {
         let mut keys = HashSet::new();
         let mut commits: Vec<(Key, &Eligible)> = eligible.iter().map(|e| (e.key(), e)).collect();
         commits.retain(|(key, _)| keys.insert(key.clone()));
@@ -782,7 +815,10 @@ impl<'p> StorePreparer<'p> {
         self.number += 1;
         let id = RequestId(self.number);
         let mut run = Run::default();
-        if let Err(why) = self.record(&commits, &mut run) {
+        for Kept { of, why } in kept {
+            run.not_prepared(of, why);
+        }
+        if let Err(why) = self.record(&commits, kept, &mut run) {
             return self.without_request(id, &why, run);
         }
 
@@ -803,7 +839,7 @@ impl<'p> StorePreparer<'p> {
         }
         // A row that a publish has added meanwhile is served too.
         let is_replaced = read_record(self.publisher.dir()).map_or(true, |rec| rec != run.serving);
-        if is_replaced && let Err(why) = self.record(&commits, &mut run) {
+        if is_replaced && let Err(why) = self.record(&commits, kept, &mut run) {
             return self.without_request(id, &why, run);
         }
         // Short of room only, it has looked at every commit all the same, and
@@ -873,21 +909,33 @@ impl<'p> StorePreparer<'p> {
 
     /// Take what the serving table has for the commits. An error is why that is
     /// not known: a request without it would drop what is served.
-    fn record(&self, commits: &[(Key, &Eligible)], run: &mut Run<'p>) -> Result<(), String> {
+    fn record(
+        &self,
+        commits: &[(Key, &Eligible)],
+        kept: &[Kept],
+        run: &mut Run<'p>,
+    ) -> Result<(), String> {
         let dir = self.publisher.dir();
         let current = || read_record(dir).map_err(|e| format!("{e:#}"));
         let mut rec = current()?;
         for _ in 0..READS_OF_THE_TABLE {
             run.recorded.clear();
+            run.kept.clear();
             run.serving = rec.clone();
             // Nothing was published yet.
             let Some(of) = &rec else { return Ok(()) };
             let taken = Recorded::serving(dir, of).and_then(|recorded| {
+                let row = |key: &Key| {
+                    Expected::recorded_of(&recorded, &key.repo, &key.commit, &key.listing)
+                };
                 for (key, _) in commits {
-                    let row =
-                        Expected::recorded_of(&recorded, &key.repo, &key.commit, &key.listing);
-                    if let Some(expected) = row? {
+                    if let Some(expected) = row(key)? {
                         run.recorded.insert(key.clone(), expected);
+                    }
+                }
+                for key in kept.iter().map(|kept| kept.of.key()) {
+                    if let Some(expected) = row(&key)? {
+                        run.kept.push((key, expected));
                     }
                 }
                 Ok(())
@@ -1399,6 +1447,10 @@ impl<'p> StorePreparer<'p> {
             if let Some(expected) = rest.or(kept) {
                 self.held.insert(key.clone(), expected);
             }
+        }
+        for (key, expected) in run.kept.drain(..) {
+            request = request.keep(&expected);
+            asked.push(key);
         }
         // Those of commits that are not served any more.
         let not_served = before.into_values();

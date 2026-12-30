@@ -1219,6 +1219,28 @@ impl GenExpander<'_> {
     /// A repeated `(LiveRef, GPath)` is an error (the overlay is
     /// inconsistent), never merged silently.
     pub fn occurrences(&mut self, d: GDoc, out: &mut Vec<(LiveRef, GPath)>) -> Result<()> {
+        let (g, from) = (self.g, out.len());
+        self.occurrences_as_listed(d, out)?;
+        if let Some(w) = out[from..].windows(2).find(|w| w[0] == w[1]) {
+            let lr = &g.live[w[0].0 as usize];
+            bail!(
+                "snapshot lists {} {} {} twice (overlay is inconsistent)",
+                lr.repo,
+                lr.name,
+                g.path(w[0].1)?
+            );
+        }
+        Ok(())
+    }
+
+    /// As [`occurrences`](Self::occurrences), with each repeated one as often as
+    /// it is listed: for whoever finds out by itself which ref it is of, so that
+    /// the other refs that have `d` can be read all the same.
+    pub fn occurrences_as_listed(
+        &mut self,
+        d: GDoc,
+        out: &mut Vec<(LiveRef, GPath)>,
+    ) -> Result<()> {
         let g = self.g;
         let from = out.len();
         let adds = if d < g.nb {
@@ -1241,15 +1263,6 @@ impl GenExpander<'_> {
         };
         out.extend_from_slice(adds);
         out[from..].sort_unstable();
-        if let Some(w) = out[from..].windows(2).find(|w| w[0] == w[1]) {
-            let lr = &g.live[w[0].0 as usize];
-            bail!(
-                "snapshot lists {} {} {} twice (overlay is inconsistent)",
-                lr.repo,
-                lr.name,
-                g.path(w[0].1)?
-            );
-        }
         Ok(())
     }
 }

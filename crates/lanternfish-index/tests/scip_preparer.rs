@@ -16,7 +16,7 @@ use lanternfish_core::{BlobKey, Manifest, SkipRules};
 use lanternfish_index::SpikeEngine;
 use lanternfish_index::limits::BuildOpts;
 use lanternfish_index::scip::preparer::{
-    Eligible, Pass, Served, StorePreparer, indexes_read_for_test,
+    Eligible, Kept, Pass, Served, StorePreparer, indexes_read_for_test,
 };
 use lanternfish_index::scip::publish::{Published, Publisher, Request, STAGING_DIR};
 use lanternfish_index::scip::table::{self, LogKind, LogRecord, Opened, Table};
@@ -723,6 +723,48 @@ fn a_commit_that_is_not_eligible_has_no_row() {
     fx.served(&publisher, &[(0, 0), (1, 0)]);
     let only = fx.eligible(&[(1, 0)]);
     let pass = fx.preparer(&publisher).pass(&only, &mut fx.files());
+    whole(fx.publish(quiet(pass)));
+    assert_eq!(fx.labels(), [(1, 0)]);
+}
+
+/// It is not looked at either: what the store has for it is something else by
+/// now. The operator is told why, and once.
+#[test]
+fn a_commit_that_cannot_be_listed_keeps_its_row_and_stops_no_other() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    fx.served(&publisher, &[(0, 0), (0, 1)]);
+    fx.file((1, 0), "tool");
+    fs::remove_file(fx.filed((0, 0)).join("x.scip")).unwrap();
+    file_indexes(&fx.store, A, fx.commit((0, 0)), &[]);
+    let kept = |of: Eligible| Kept {
+        of,
+        why: "why".into(),
+    };
+    let first = kept(fx.eligible(&[(0, 0)]).remove(0));
+    // One that never had a listing has no row, and gets none.
+    let mut other = fx.eligible(&[(1, 1)]).remove(0);
+    other.listing = [0; 32];
+    fx.file((1, 1), "tool");
+    let all = [first, kept(other)];
+    let mut preparer = fx.preparer(&publisher);
+    for others in [[(0, 1), (1, 0)], [(1, 0), (1, 2)]] {
+        let pass = preparer.pass_keeping(&fx.eligible(&others), &all, &mut fx.files());
+        let id = pass.id;
+        let (events, request) = told(pass);
+        let texts: Vec<_> = events.iter().map(LogRecord::text).collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(texts.iter().all(|text| text.ends_with("why")), "{texts:?}");
+        let published = fx.publish(request);
+        preparer.after_publish(id, &published);
+        whole(published);
+        let is_served = others[0] == (0, 1);
+        let rows = [(0, 0), (0, 1), (1, 0)];
+        let rows = rows.into_iter().filter(|at| *at != (0, 1) || is_served);
+        assert_eq!(fx.labels(), rows.collect::<Vec<_>>());
+    }
+    // A pass that does not name it any more looks at it again.
+    let pass = preparer.pass(&fx.eligible(&[(0, 0), (1, 0)]), &mut fx.files());
     whole(fx.publish(quiet(pass)));
     assert_eq!(fx.labels(), [(1, 0)]);
 }

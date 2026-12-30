@@ -14,6 +14,13 @@
 //! is left out ([`Skipped`]): a list that is empty or cut short because of an
 //! error would withdraw what it lacks.
 //!
+//! One thing is wrong with a commit alone: its tree has a path twice, which git
+//! lets through when it is told not to look (`fsck_objects`, `fsck_skip`). Such a
+//! commit has no listing, so nothing can be prepared for it. It stops no other,
+//! and a row that it has stays ([`Kept`]). It has one only from other content
+//! rules, as a listing is a function of the tree and the rules; the listing of
+//! that row is known to the process that saw it, and to none after a restart.
+//!
 //! # How passes and publishes are ordered
 //!
 //! - **The index role is the only writer of its index directory, and the worker
@@ -71,7 +78,7 @@ use anyhow::{Context, Result, bail, ensure};
 use lanternfish_core::{BlobKey, Manifest, SkipRules};
 use lanternfish_index::generation::{Generation, SegmentCache};
 use lanternfish_index::scip::Listing;
-use lanternfish_index::scip::preparer::{Eligible, RequestId, Served, StorePreparer};
+use lanternfish_index::scip::preparer::{Eligible, Kept, RequestId, Served, StorePreparer};
 use lanternfish_index::scip::publish::{Published, Publisher, Request, Wants};
 use lanternfish_index::scip::table::{LogKind, OperatorOnly};
 use lanternfish_index::snapshot::{SnapshotRecord, read_record};
@@ -389,22 +396,33 @@ type ListingOf = [String; 3];
 #[derive(Default)]
 struct Identities {
     rules: Option<SkipRules>,
-    of: HashMap<ListingOf, [u8; 32]>,
+    /// None for a commit that has no listing.
+    of: HashMap<ListingOf, Option<[u8; 32]>>,
+    /// The last ones under other rules.
+    before: HashMap<ListingOf, [u8; 32]>,
 }
 
+/// In the place of the identity of a commit that never had a listing: no row is
+/// of it.
+const NO_LISTING: [u8; 32] = [0; 32];
+
+const TWICE: &str = "a path is there twice in its tree";
+
 /// Each served ref that `refs` takes, with its commit and the identity of its
-/// listing. An error is of all of it: no part is given.
+/// listing; and those that have none. An error is of all of it: no part is given.
 fn eligible(
     g: &Generation,
     refs: &Refs,
     known: &mut Identities,
     stop: &AtomicBool,
-) -> Result<Vec<Eligible>> {
+) -> Result<(Vec<Eligible>, Vec<Kept>)> {
     let m = g
         .manifest()
         .context("the served generation has no manifest")?;
     if known.rules.as_ref() != Some(g.content_rules()) {
-        known.of.clear();
+        let old = known.of.drain();
+        let old = old.filter_map(|(key, identity)| Some((key, identity?)));
+        known.before.extend(old);
         known.rules = Some(g.content_rules().clone());
     }
     let taken = refs.of(m);
@@ -422,19 +440,33 @@ fn eligible(
     for some in left.chunks(LISTED_TOGETHER) {
         let at: Vec<u32> = some.iter().map(|(_, at)| *at).collect();
         for ((key, _), files) in some.iter().zip(files_of(g, &at, stop)?) {
-            let identity = *listing_of(g, &files)?.identity();
+            let identity = listing_of(g, &files)?.map(|listing| *listing.identity());
             known.of.insert(key.clone(), identity);
         }
     }
     let used: HashSet<ListingOf> = taken.iter().map(|of| key(*of)).collect();
     known.of.retain(|key, _| used.contains(key));
-    let each = taken.iter().map(|of| Eligible {
-        repo: of[0].into(),
-        commit: of[1].into(),
-        listing: known.of[&key(*of)],
-        ref_name: of[3].into(),
-    });
-    Ok(each.collect())
+    known.before.retain(|key, _| used.contains(key));
+    let (mut eligible, mut kept) = (Vec::new(), BTreeMap::new());
+    for of in &taken {
+        let key = key(*of);
+        let identity = known.of[&key];
+        let last = known.before.get(&key).copied().unwrap_or(NO_LISTING);
+        let commit = Eligible {
+            repo: of[0].into(),
+            commit: of[1].into(),
+            listing: identity.unwrap_or(last),
+            ref_name: of[3].into(),
+        };
+        if identity.is_some() {
+            eligible.push(commit);
+        } else {
+            // Once for all its refs.
+            let why = TWICE.into();
+            kept.insert(key, Kept { of: commit, why });
+        }
+    }
+    Ok((eligible, kept.into_values().collect()))
 }
 
 /// The live refs by repository and name.
@@ -443,7 +475,8 @@ fn live_refs(g: &Generation) -> HashMap<(&str, &str), u32> {
     each.map(|(r, at)| ((&*r.repo, &*r.name), at)).collect()
 }
 
-/// The files of each of the live refs `at`, as (path, document).
+/// The files of each of the live refs `at`, as (path, document). A path that a
+/// ref has twice is there twice.
 fn files_of(g: &Generation, at: &[u32], stop: &AtomicBool) -> Result<Vec<Vec<(u32, u32)>>> {
     let place: HashMap<u32, usize> = at.iter().copied().zip(0..).collect();
     let mut files = vec![Vec::new(); at.len()];
@@ -451,7 +484,7 @@ fn files_of(g: &Generation, at: &[u32], stop: &AtomicBool) -> Result<Vec<Vec<(u3
     for doc in g.docs_of_refs(&at.iter().copied().collect::<RoaringBitmap>())? {
         ensure!(!stop.load(Ordering::Relaxed), STOPPING);
         found.clear();
-        expander.occurrences(doc, &mut found)?;
+        expander.occurrences_as_listed(doc, &mut found)?;
         for (r, path) in &found {
             if let Some(n) = place.get(r) {
                 files[*n].push((*path, doc));
@@ -461,13 +494,13 @@ fn files_of(g: &Generation, at: &[u32], stop: &AtomicBool) -> Result<Vec<Vec<(u3
     Ok(files)
 }
 
-fn listing_of(g: &Generation, files: &[(u32, u32)]) -> Result<Listing> {
+/// None when a path is there twice.
+fn listing_of(g: &Generation, files: &[(u32, u32)]) -> Result<Option<Listing>> {
     let each = files.iter().map(|(path, doc)| {
         let key: BlobKey = g.blob_key(*doc)?.parse()?;
         Ok((g.path(*path)?.to_string(), key))
     });
-    let files = each.collect::<Result<Vec<_>>>()?;
-    Listing::new(files).context("a path is there twice")
+    Ok(Listing::new(each.collect::<Result<Vec<_>>>()?))
 }
 
 const STOPPING: &str = "the daemon stops";
@@ -510,7 +543,7 @@ impl Served for Files<'_> {
         for (_, doc) in &files {
             self.docs.insert(g.blob_key(*doc)?.parse()?, *doc);
         }
-        listing_of(g, &files)
+        listing_of(g, &files)?.context(TWICE)
     }
 
     fn blob(&mut self, _: &Eligible, id: &BlobKey) -> Result<Self::Blob> {
@@ -538,6 +571,8 @@ struct Looked {
     /// The generation it is of.
     of: SnapshotRecord,
     eligible: Vec<Eligible>,
+    /// Those that cannot be prepared.
+    kept: Vec<Kept>,
     /// The room for one build ([`build_room`]). It is that of the base, which
     /// does not change, so it is read once for a generation.
     room: u64,
@@ -619,19 +654,22 @@ impl<'h, 'p> Worker<'h, 'p> {
     }
 
     fn pass(&mut self, now: Instant) -> Result<bool, Skipped> {
-        let Looked { eligible, room, .. } = self.look()?;
-        self.hand.know(&eligible, &self.settings.refs);
+        let looked = self.look()?;
+        let (eligible, kept) = (&looked.eligible, &looked.kept);
+        let kept_too = kept.iter().map(|kept| &kept.of);
+        let all: Vec<_> = eligible.iter().chain(kept_too).cloned().collect();
+        self.hand.know(&all, &self.settings.refs);
         // Staging must leave the index role what it needs: at the plain floor the
         // next update would go below it, and every one after that be refused.
         self.preparer
-            .set_floor(self.settings.floor.saturating_add(room));
+            .set_floor(self.settings.floor.saturating_add(looked.room));
         let mut files = Files {
             dir: &self.settings.index_dir,
             open: None,
             docs: HashMap::new(),
             stop: &self.hand.stop,
         };
-        let pass = self.preparer.pass(&eligible, &mut files);
+        let pass = self.preparer.pass_keeping(eligible, kept, &mut files);
         if self.hand.is_stopped() {
             return Err(STOPPING.into());
         }
@@ -644,7 +682,7 @@ impl<'h, 'p> Worker<'h, 'p> {
                 // Whatever was lost is there again. And each row that serves is of
                 // a commit of this pass: those of passes before are done with, or
                 // they would add up for as long as nothing is published.
-                self.hand.know_only(&eligible);
+                self.hand.know_only(&all);
                 (self.failures, self.repair_at) = (0, None);
                 return Ok(false);
             }
@@ -659,7 +697,7 @@ impl<'h, 'p> Worker<'h, 'p> {
             }
         }
         self.hand.offer(pass.id, request);
-        self.asked = Some((pass.id, eligible));
+        self.asked = Some((pass.id, all));
         Ok(true)
     }
 
@@ -675,12 +713,18 @@ impl<'h, 'p> Worker<'h, 'p> {
             index_dir, refs, ..
         } = &self.settings;
         let g = open(index_dir).map_err(failed)?;
-        let eligible = eligible(&g, refs, &mut self.identities, &self.hand.stop).map_err(failed)?;
+        let found = eligible(&g, refs, &mut self.identities, &self.hand.stop);
+        let (eligible, kept) = found.map_err(failed)?;
         // Another may have replaced `rec`: then all is of that one. It is pinned,
         // so its base is there in full.
         let of = g.record().unwrap_or(&rec).clone();
         let room = build_room(index_dir, &of, self.settings.headroom);
-        let looked = Looked { of, eligible, room };
+        let looked = Looked {
+            of,
+            eligible,
+            kept,
+            room,
+        };
         self.last = Some(looked.clone());
         Ok(looked)
     }

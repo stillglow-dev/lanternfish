@@ -551,6 +551,41 @@ fn an_error_listing_refs_skips_the_pass_and_keeps_the_rows() {
     assert!(fx.has_row(A, &main, &[]));
 }
 
+/// A commit whose tree has one path twice, of two contents or of one that the
+/// other repository has too. git refuses it unless it is told not to look.
+#[test]
+fn a_commit_that_cannot_be_listed_stops_no_other() {
+    let _log = log_sink::alone();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, main) = remote(root, "a", &[]);
+    for (name, second) in [("b", "other"), ("c", FILES.1)] {
+        let (b, _) = remote(root, name, &[]);
+        let twice = b.commit(None, &[FILES, ("a.go", second)]);
+        b.set_ref("refs/heads/main", &twice);
+        let store = root.join("store");
+        file_index(&store, A, &main, "tool");
+        file_index(&store, &format!("plain/{name}"), &twice, "tool");
+        let extra = format!("{}[sync]\nfsck_objects = false\n", scip(root));
+        let dir = root.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let mut fx = Fx::new(&dir, &[("a", &a), (name, &b)], &extra);
+        fx.sync();
+        let publisher = start(&fx.cfg.index_dir());
+        let hand = Hand::new(&publisher);
+        let mut worker = fx.worker(&hand);
+        fx.update(&hand);
+        let (asks, told) = events(|| fx.pass(&mut worker, &hand, Instant::now()));
+        assert!(asks, "{told:?}");
+        assert!(fx.has_row(A, &main, &[]));
+        assert_eq!(told.len(), 2, "{told:?}");
+        let refused = told.iter().find(|e| e["event"] == "scip_refused").unwrap();
+        assert_eq!(refused["repository"], format!("plain/{name}"));
+        assert_eq!(refused["commit"], *twice);
+        assert_eq!(refused["reason"], "a path is there twice in its tree");
+    }
+}
+
 /// By the very update that takes the ref away, if a pass has seen it before. A
 /// daemon that has just started does not know whose the row is: then by the
 /// first pass, whose publish does not wait for the others' interval.
