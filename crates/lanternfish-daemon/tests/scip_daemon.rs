@@ -21,8 +21,11 @@ use lanternfish_core::BlobKey;
 use lanternfish_daemon::config::Config;
 use lanternfish_daemon::identity::{self, NoResolver};
 use lanternfish_daemon::indexer::{Indexer, IndexerConfig, RunKind, RunOutcome, Wake};
+use lanternfish_daemon::ops::{self, OpsSource};
 use lanternfish_daemon::run::index_loop_detached;
-use lanternfish_daemon::scip::{Hand, PASS_EVERY, PUBLISH_EVERY, REPAIR_FIRST, Settings, Worker};
+use lanternfish_daemon::scip::{
+    Hand, PASS_EVERY, PUBLISH_EVERY, REPAIR_FIRST, ScipStatus, Settings, Worker,
+};
 use lanternfish_daemon::sync::{HostSync, inventory, plain_budget, plain_perm_sweep, revive};
 use lanternfish_index::SpikeEngine;
 use lanternfish_index::nav::NavBuild;
@@ -80,14 +83,24 @@ fn filed(store: &Path, repo: &str, commit: &str) -> PathBuf {
 
 /// File an index made by `tool` for `commit` of `repo`.
 fn file_index(store: &Path, repo: &str, commit: &str, tool: &str) {
-    let (dir, bytes) = (filed(store, repo, commit), index(tool));
+    file_bytes(store, repo, commit, "x.scip", &index(tool));
+}
+
+/// The hash of an index, as a manifest has it.
+fn sha256(bytes: &[u8]) -> String {
+    let sum = ring::digest::digest(&ring::digest::SHA256, bytes);
+    sum.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// File `bytes` as the one index of `commit` of `repo`, under `name`.
+fn file_bytes(store: &Path, repo: &str, commit: &str, name: &str, bytes: &[u8]) {
+    let dir = filed(store, repo, commit);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(store.join(".lanternfish-store"), b"").unwrap();
-    std::fs::write(dir.join("x.scip"), &bytes).unwrap();
-    let sum = ring::digest::digest(&ring::digest::SHA256, &bytes);
-    let sum: String = sum.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(dir.join(name), bytes).unwrap();
+    let sum = sha256(bytes);
     let listed =
-        serde_json::json!([{"name": "x.scip", "bytes": bytes.len(), "sha256": sum, "root": ""}]);
+        serde_json::json!([{"name": name, "bytes": bytes.len(), "sha256": sum, "root": ""}]);
     let manifest =
         serde_json::json!({"format": 1, "repo": repo, "commit": commit, "indexes": listed});
     std::fs::write(dir.join("index.json"), manifest.to_string()).unwrap();
@@ -1433,4 +1446,120 @@ fn the_worker_begins_below_the_floor_while_a_push_waits() {
     wake.stop();
     role.join().unwrap().unwrap();
     assert_eq!(fx.served(A), first);
+}
+
+// ------------------------------------------------------ the operator's view
+
+/// A daemon that serves, as its operator listener sees it.
+struct Seen(Option<ScipStatus>);
+
+impl OpsSource for Seen {
+    fn serving_generation(&self) -> Option<u64> {
+        Some(1)
+    }
+    fn store_ok(&self) -> bool {
+        true
+    }
+    fn perm_stats(&self) -> (u64, u64, u64) {
+        (0, 0, 0)
+    }
+    fn refresh_failing_s(&self) -> Option<u64> {
+        None
+    }
+    fn index_status(&self) -> Option<ops::IndexStatus> {
+        Some(ops::IndexStatus::default())
+    }
+    fn scip_status(&self) -> Option<ScipStatus> {
+        self.0.clone()
+    }
+}
+
+const OPS_TOKEN: &str = "ops-token-scip-0123456789abcdef0123";
+
+/// What the operator listener answers on `path`, with or without a token set and
+/// sent.
+fn operator(scip: Option<ScipStatus>, path: &str, token: Option<&str>) -> (u16, String) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let loopback = std::net::Ipv4Addr::LOCALHOST.into();
+    let app = ops::router(Arc::new(Seen(scip)), token, Some(loopback));
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"));
+    let listener = listener.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    rt.spawn(async move { axum::serve(listener, app).await });
+    let (status, body) = common::request(&addr, "GET", path, token, b"");
+    (status, String::from_utf8(body).unwrap())
+}
+
+/// The metrics of `hand`'s worker and publishes, as an operator with the token
+/// reads them.
+fn metrics(hand: &Hand<'_>) -> String {
+    let (status, text) = operator(Some(hand.status()), "/metrics", Some(OPS_TOKEN));
+    assert_eq!(status, 200);
+    text
+}
+
+/// Whether `text` has this line.
+fn has_line(text: &str, line: &str) -> bool {
+    text.lines().any(|l| l == line)
+}
+
+/// One repository with a prepared index and one whose index is refused.
+#[test]
+fn scip_metrics_name_no_repository() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, first) = remote(root, "quokka", &[]);
+    let (b, second) = remote(root, "wombat", &[]);
+    let store = root.join("store");
+    let (good, bad) = (index("tool"), b"numbat".to_vec());
+    file_bytes(&store, "plain/quokka", &first, "bilby.scip", &good);
+    file_bytes(&store, "plain/wombat", &second, "potoroo.scip", &bad);
+    let mut fx = Fx::new(root, &[("quokka", &a), ("wombat", &b)], &scip(root));
+    fx.sync();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    let mut worker = fx.worker(&hand);
+    fx.update(&hand);
+    assert!(fx.pass(&mut worker, &hand, Instant::now()));
+    assert!(fx.has_row("plain/quokka", &first, &[]));
+
+    let text = metrics(&hand);
+    for line in [
+        "lf_scip_available 1",
+        "lf_scip_store_up 1",
+        "lf_scip_commits{state=\"served\"} 1",
+        "lf_scip_commits{state=\"waiting\"} 0",
+        "lf_scip_commits{state=\"refused\"} 1",
+        "lf_scip_commits{state=\"set_aside\"} 0",
+        "lf_scip_commits{state=\"kept_unlisted\"} 0",
+        "lf_scip_refused_total{reason=\"not_an_index\"} 1",
+        "lf_scip_refused_total{reason=\"other\"} 0",
+        "lf_scip_passes_total{result=\"complete\"} 1",
+        "lf_scip_passes_total{result=\"ended_early\"} 0",
+        "lf_scip_passes_total{result=\"skipped\"} 0",
+        // The first build, which had nothing to write, and the table.
+        "lf_scip_publishes_total{result=\"written\"} 2",
+        "lf_scip_publishes_total{result=\"not_written\"} 0",
+        "lf_scip_publishes_total{result=\"refused_older\"} 0",
+        "lf_scip_publishes_total{result=\"below_floor\"} 0",
+    ] {
+        assert!(has_line(&text, line), "{line}: {text}");
+    }
+    let row = std::fs::read_dir(fx.cfg.index_dir().join("segments")).unwrap();
+    let files = row.flat_map(|dir| std::fs::read_dir(dir.unwrap().path()).unwrap());
+    let files = files.map(|e| e.unwrap().file_name().into_string().unwrap());
+    let prepared: Vec<_> = files.filter(|n| n.ends_with(".lfprep")).collect();
+    assert_eq!(prepared.len(), 1);
+    let (good, bad) = (sha256(&good), sha256(&bad));
+    let stem = prepared[0].strip_suffix(".lfprep").unwrap();
+    let id = ["quokka", "wombat", "plain", &first, &second];
+    let files = ["a.go", "bilby", "potoroo", "lfprep", stem, &good, &bad];
+    for name in id.into_iter().chain(files) {
+        assert!(!text.contains(name), "{name}: {text}");
+    }
 }
