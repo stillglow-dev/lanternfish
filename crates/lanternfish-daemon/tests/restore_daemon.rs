@@ -346,26 +346,79 @@ fn run_cli(args: &[&str], config: &Path, file: &Path) -> std::process::Output {
         .unwrap()
 }
 
-fn restore_cannot_regrant(hand_copy: bool) {
+/// How [`restore_cannot_regrant`] takes its backup and puts it back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case {
+    /// `backup` once the daemon has set the clock mark, then `restore`.
+    Restore,
+    /// `backup` before any daemon has set a clock mark, then `restore`.
+    RestoreWithoutMark,
+    /// As [`Case::Restore`], but the file is copied into place by hand.
+    HandCopy,
+}
+
+/// Whether the backup `file` holds a clock high-water mark. Read as plain
+/// SQL: opening it as a [`Store`] would run the restore reset.
+fn backup_has_mark(file: &Path) -> bool {
+    rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM store_meta WHERE key = 'clock_high_water')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// Wait until the running daemon has set the store's clock high-water mark:
+/// a thread of its own does, so an answer from its listeners does not mean
+/// the mark is there.
+fn wait_for_clock_mark(w: &World) -> UnixMillis {
+    eventually(Duration::from_secs(30), "the clock mark", || {
+        Store::open_read_only(&default_path(&w.data))
+            .unwrap()
+            .clock_high_water()
+            .unwrap()
+    })
+}
+
+fn restore_cannot_regrant(case: Case) {
+    let hand_copy = case == Case::HandCopy;
+    let without_mark = case == Case::RestoreWithoutMark;
     let _serial = common::serial();
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let w = world(dir.path());
     repo_sweep(&w, true);
     user_round(&w, true);
 
+    let backup = dir.path().join("state.backup");
+    let take_backup = || -> Value {
+        let out = run_cli(&["backup"], &w.config, &backup);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    // A backup taken while the daemon starts can come before the daemon's
+    // first clock mark. Taken before the daemon starts, it always does.
+    let early = without_mark.then(|| {
+        common::apply_config_identity(&w.config);
+        common::private_data_dir(&w.config);
+        take_backup()
+    });
+
     let (d, q, ops) = start(&w.config);
     assert_eq!(visible(&q, ALICE), ["edge", "vendorer", "alpha"]);
     assert_eq!(visible(&q, BOB), ["alpha"]);
 
-    // An online backup while the daemon runs.
-    let backup = dir.path().join("state.backup");
-    let out = run_cli(&["backup"], &w.config, &backup);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+    // Otherwise an online backup while the daemon runs.
+    let summary = early.unwrap_or_else(|| {
+        wait_for_clock_mark(&w);
+        take_backup()
+    });
+    assert_eq!(backup_has_mark(&backup), !without_mark);
     assert!(summary["source_instance"].is_string(), "{summary}");
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(
@@ -406,12 +459,16 @@ fn restore_cannot_regrant(hand_copy: bool) {
         );
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(v["repos_reset"], 3, "{v}");
-        // Review L-i: the backup's clock mark lags; the output says so.
-        assert!(v["clock_mark_lag_s"].is_u64(), "{v}");
-        assert!(
-            v["clock_note"]
-                .as_str()
-                .is_some_and(|n| n.contains("reset-clock-mark")),
+        // Review L-i: the backup's clock mark lags; the output says so, and
+        // says when there is no mark instead of giving it an age.
+        let note = v["clock_note"].as_str().unwrap();
+        assert!(note.contains("reset-clock-mark"), "{v}");
+        assert_eq!(v["clock_mark_lag_s"].is_u64(), !without_mark, "{v}");
+        assert_eq!(v["clock_mark_lag_s"].is_null(), without_mark, "{v}");
+        assert_eq!(note.contains("as old as the backup"), !without_mark, "{v}");
+        assert_eq!(
+            note.contains("holds no clock high-water mark"),
+            without_mark,
             "{v}"
         );
         assert_ne!(v["instance"], summary["source_instance"], "{v}");
@@ -419,8 +476,14 @@ fn restore_cannot_regrant(hand_copy: bool) {
 
     // The daemon opens the restored store first (its open runs the
     // reset); the sync role's config apply follows, as it would.
+    let started = UnixMillis::now();
     let (mut d, q, ops) = start_serve_only(&w.config);
     common::apply_config_identity(&w.config);
+    if without_mark {
+        // As the note says: this start sets the mark from the clock.
+        let mark = wait_for_clock_mark(&w);
+        assert!(mark >= started && mark <= UnixMillis::now(), "{mark:?}");
+    }
     if hand_copy {
         // The writable open at start ran the reset.
         assert!(
@@ -560,12 +623,20 @@ fn restore_removes_the_dependency_graph() {
 
 #[test]
 fn restore_subcommand_cannot_regrant_revoked_access() {
-    restore_cannot_regrant(false);
+    restore_cannot_regrant(Case::Restore);
+}
+
+/// A backup can hold no clock high-water mark. `restore` accepts it, its
+/// output does not give the missing mark an age, and revoked access stays
+/// revoked all the same.
+#[test]
+fn restore_of_a_backup_without_a_clock_mark_cannot_regrant_revoked_access() {
+    restore_cannot_regrant(Case::RestoreWithoutMark);
 }
 
 #[test]
 fn hand_copied_backup_cannot_regrant_revoked_access() {
-    restore_cannot_regrant(true);
+    restore_cannot_regrant(Case::HandCopy);
 }
 
 /// F3 (perm-freshness): at most one process per `data_dir` runs the sync
