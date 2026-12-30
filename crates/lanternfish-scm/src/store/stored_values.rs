@@ -548,12 +548,13 @@ fn listing() -> String {
         "store_meta.value of restore_pending",
         &[json(&marker)],
     );
-    // `store_meta`: the value form per key. `restored_at` is parsed
-    // strictly (`Store::restore_status`), the clock mark through `CAST`.
+    // `store_meta`: the value form per key. `restored_at` and the sweep
+    // floor are parsed strictly (`Store::restore_status`), the clock mark through `CAST`.
     let v = vec![
         format!("{}=32 lowercase hex", super::restore::INSTANCE),
         format!("{}=RestoreMarker", super::restore::MARKER),
         format!("{}=decimal unix ms", super::restore::RESTORED_AT),
+        format!("{}=decimal sweep id", super::restore::SWEEP_FLOOR),
         "clock_high_water=decimal unix ms".to_string(),
     ];
     line(&mut out, "store_meta values", "store_meta.key/value", &v);
@@ -775,6 +776,10 @@ const PINNED_BLOCKS: &[(i64, &str)] = &[
     ),
     (
         21,
+        "1e292abc4f1c87e397275528d9b88d79406bcfa6e2220a8c550d7801b1c0a8db",
+    ),
+    (
+        22,
         "1e292abc4f1c87e397275528d9b88d79406bcfa6e2220a8c550d7801b1c0a8db",
     ),
 ];

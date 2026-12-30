@@ -31,8 +31,12 @@
 //! - `acl_epoch = max(epoch + 1, now)` (monotonic even though the live
 //!   store's epoch is unknown), with its outbox row;
 //! - an `alert` row of kind `restore`;
-//! - `restored_at = now` (sweeps that started before it count for nothing,
-//!   see [`Store::perm_facts`]) and a fresh `instance_id`.
+//! - `restored_sweep_floor` = the newest `sweep_id` the backup holds: only
+//!   sweeps with a larger id began after the restore, and only they count
+//!   (`after_restore!`, [`Store::perm_facts`]). Ids only grow, so this holds
+//!   whatever the clocks of this machine and of the backup's say;
+//! - `restored_at = now` (reported, never compared with a sweep's time) and
+//!   a fresh `instance_id`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -84,22 +88,40 @@ pub struct ResetDone {
 pub struct HostResync {
     pub host: HostId,
     pub kind: HostKind,
-    /// A finished, non-suspect repo sweep started at or after the reset.
+    /// A finished, non-suspect repo sweep begun after the reset.
     pub repo_sweep: bool,
-    /// A user round started at or after the reset.
+    /// A finished user round begun after the reset.
     pub user_round: bool,
 }
 
 /// The state of the last restore, if the store was ever restored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreStatus {
+    /// The wall clock at the reset: for display, never for a decision.
     pub restored_at: UnixMillis,
     pub hosts: Vec<HostResync>,
 }
 
 pub(super) const MARKER: &str = "restore_pending";
 pub(super) const RESTORED_AT: &str = "restored_at";
+/// The newest `sweep_id` at the last reset (0: there was none).
+pub(super) const SWEEP_FLOOR: &str = "restored_sweep_floor";
 pub(super) const INSTANCE: &str = "instance_id";
+
+/// SQL: the sweep row `w` began after the last restore, or the store was
+/// never restored. Decided by the order of the sweep ids, never by a time:
+/// the clock at the restore can be behind the backup's sweeps. A restored
+/// store without its floor counts no sweep (fail closed).
+macro_rules! after_restore {
+    () => {
+        "w.sweep_id > COALESCE(
+            (SELECT CAST(m.value AS INTEGER) FROM store_meta m
+              WHERE m.key = 'restored_sweep_floor'),
+            (SELECT 9223372036854775807 FROM store_meta m WHERE m.key = 'restored_at'),
+            0)"
+    };
+}
+pub(super) use after_restore;
 
 fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn
@@ -569,6 +591,10 @@ pub(super) fn reset_if_marked(conn: &mut Connection, now: UnixMillis) -> Result<
     )?;
     tx.execute("DELETE FROM store_meta WHERE key = ?1", params![MARKER])?;
     set_meta(&tx, RESTORED_AT, &now.0.to_string())?;
+    let floor: i64 = tx.query_row("SELECT COALESCE(MAX(sweep_id), 0) FROM sweep", [], |r| {
+        r.get(0)
+    })?;
+    set_meta(&tx, SWEEP_FLOOR, &floor.to_string())?;
     // SQLite's randomblob is a CSPRNG (no extra dependency).
     tx.execute(
         "UPDATE store_meta SET value = lower(hex(randomblob(16))) WHERE key = ?1",
@@ -613,15 +639,24 @@ impl Store {
         let at: i64 = at
             .parse()
             .map_err(|_| StoreError::Corrupt(format!("restored_at {at:?}")))?;
-        let mut st = self.conn.prepare(
+        // Checked here, compared in SQL (`after_restore!`).
+        let floor = meta(&self.conn, SWEEP_FLOOR)?;
+        if floor.as_ref().is_none_or(|f| f.parse::<i64>().is_err()) {
+            return Err(StoreError::Corrupt(format!("{SWEEP_FLOOR} {floor:?}")));
+        }
+        let mut st = self.conn.prepare(concat!(
             "SELECT h.host_id, h.kind,
                     EXISTS (SELECT 1 FROM sweep w WHERE w.host_id = h.host_id AND w.kind = 'repo'
-                              AND w.finished_at IS NOT NULL AND w.suspect = 0 AND w.started_at >= ?1),
+                              AND w.finished_at IS NOT NULL AND w.suspect = 0 AND ",
+            after_restore!(),
+            "),
                     EXISTS (SELECT 1 FROM sweep w WHERE w.host_id = h.host_id AND w.kind = 'user'
-                              AND w.finished_at IS NOT NULL AND w.started_at >= ?1)
-             FROM host h ORDER BY h.host_id",
-        )?;
-        let rows = st.query_map(params![at], |r| {
+                              AND w.finished_at IS NOT NULL AND ",
+            after_restore!(),
+            ")
+             FROM host h ORDER BY h.host_id"
+        ))?;
+        let rows = st.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,

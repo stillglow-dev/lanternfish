@@ -20,6 +20,7 @@ use std::path::Path;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use super::enroll::{self, EnrolledDesire};
+use super::restore::after_restore;
 use super::{PermState, RepoState, Result, Store, StoreError, bump_epoch, schema, unit_of};
 use crate::caps::{HostCaps, HostKind};
 use crate::model::{
@@ -1519,20 +1520,22 @@ impl Store {
 
 impl Store {
     /// R115 (§3.6, M6, N5): the host's newest **unfinished, non-suspect**
-    /// `repo` sweep that started at or after any restore, as `(sweep id,
-    /// started_at)`: the pass a restart may resume. A row older than the
-    /// restore is never returned (finishing it would count for nothing,
-    /// and its committed set would come from the backup).
+    /// `repo` sweep begun after any restore, as `(sweep id, started_at)`:
+    /// the pass a restart may resume. A row of the backup is never returned,
+    /// whatever its time (finishing it would count for nothing, and its
+    /// committed set would come from the backup).
     pub fn unfinished_repo_sweep(&self, host: &HostId) -> Result<Option<(i64, UnixMillis)>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT w.sweep_id, w.started_at FROM sweep w
+                concat!(
+                    "SELECT w.sweep_id, w.started_at FROM sweep w
                   WHERE w.host_id = ?1 AND w.kind = 'repo'
                     AND w.finished_at IS NULL AND w.suspect = 0
-                    AND w.started_at >= COALESCE((SELECT CAST(m.value AS INTEGER)
-                          FROM store_meta m WHERE m.key = 'restored_at'), 0)
-                  ORDER BY w.started_at DESC, w.sweep_id DESC LIMIT 1",
+                    AND ",
+                    after_restore!(),
+                    " ORDER BY w.started_at DESC, w.sweep_id DESC LIMIT 1"
+                ),
                 params![host.as_str()],
                 |r| Ok((r.get::<_, i64>(0)?, UnixMillis(r.get::<_, i64>(1)?))),
             )
@@ -1558,11 +1561,14 @@ impl Store {
 
 /// The start of a host's last successful repo sweep since any restore
 /// (`h` is the host row): finished, not suspect.
-const LAST_REPO_SWEEP: &str = "(SELECT MAX(w.started_at) FROM sweep w
+const LAST_REPO_SWEEP: &str = concat!(
+    "(SELECT MAX(w.started_at) FROM sweep w
       WHERE w.host_id = h.host_id AND w.kind = 'repo'
         AND w.finished_at IS NOT NULL AND w.suspect = 0
-        AND w.started_at >= COALESCE((SELECT CAST(m.value AS INTEGER)
-              FROM store_meta m WHERE m.key = 'restored_at'), 0))";
+        AND ",
+    after_restore!(),
+    ")"
+);
 
 /// The newest finished, non-suspect repo sweep of a host since any
 /// restore, by `finished_at` (`h` is the host row): one row, so
@@ -1576,9 +1582,9 @@ macro_rules! last_pass {
             " FROM sweep w
       WHERE w.host_id = h.host_id AND w.kind = 'repo'
         AND w.finished_at IS NOT NULL AND w.suspect = 0
-        AND w.started_at >= COALESCE((SELECT CAST(m.value AS INTEGER)
-              FROM store_meta m WHERE m.key = 'restored_at'), 0)
-      ORDER BY w.finished_at DESC, w.sweep_id DESC LIMIT 1)"
+        AND ",
+            after_restore!(),
+            " ORDER BY w.finished_at DESC, w.sweep_id DESC LIMIT 1)"
         )
     };
 }
@@ -3270,6 +3276,243 @@ mod tests {
         let s = Store::open(&copy).unwrap();
         assert!(s.reset_on_open().is_some());
         assert!(units_of(&s, "alice").is_empty());
+    }
+
+    // ---- "after the restore" is an order of sweeps, not of clocks ------
+
+    const DAY: i64 = 86_400_000;
+    const HOSTS: [&str; 3] = ["ga", "ge", "pg"];
+
+    /// One finished sweep of `kind` on host `h`, begun at `at`.
+    fn swept(s: &mut Store, h: &str, kind: &str, at: i64) -> i64 {
+        let w = s
+            .begin_sweep(&hid(h), "sync", kind, UnixMillis(at))
+            .unwrap();
+        s.finish_sweep(w, 1, UnixMillis(at + 1)).unwrap();
+        w
+    }
+
+    /// Marks the store at `path` as a backup taken at `taken` and resets it
+    /// with the wall clock at `now` (the seam [`Store::open`] calls).
+    fn restore_at(path: &Path, taken: i64, now: i64) {
+        super::super::mark_restore_pending(path, UnixMillis(taken)).unwrap();
+        let mut c = Connection::open(path).unwrap();
+        let r = super::super::restore::reset_if_marked(&mut c, UnixMillis(now)).unwrap();
+        assert!(r.is_some(), "the reset ran");
+    }
+
+    /// A store whose backup, taken at `t + 10`, holds on every host a
+    /// finished repo sweep and user round begun at `t` and an unfinished
+    /// repo sweep begun at `t + 5`; restored with the wall clock at `now`.
+    fn restored(dir: &Path, t: i64, now: i64) -> Store {
+        let path = default_path(dir);
+        let mut s = open(dir);
+        for h in HOSTS {
+            swept(&mut s, h, "repo", t);
+            swept(&mut s, h, "user", t);
+            s.begin_sweep(&hid(h), "sync", "repo", UnixMillis(t + 5))
+                .unwrap();
+        }
+        drop(s);
+        restore_at(&path, t + 10, now);
+        Store::open(&path).unwrap()
+    }
+
+    /// `(host, repo sweep, user round)` since the restore.
+    fn progress(s: &Store) -> Vec<(String, bool, bool)> {
+        s.restore_status()
+            .unwrap()
+            .expect("restored")
+            .hosts
+            .into_iter()
+            .map(|h| (h.host.to_string(), h.repo_sweep, h.user_round))
+            .collect()
+    }
+
+    fn all_hosts(done: bool) -> Vec<(String, bool, bool)> {
+        HOSTS.iter().map(|h| (h.to_string(), done, done)).collect()
+    }
+
+    /// The machine's clock at the restore is a day behind the backup's
+    /// sweeps: none of them counts, and each host is ready only after a new
+    /// sweep and a new round, even ones begun at an earlier time than the
+    /// backup's.
+    #[test]
+    fn a_restore_with_the_clock_behind_waits_for_new_sweeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = restored(dir.path(), 10 * DAY, 9 * DAY);
+        assert_eq!(progress(&s), all_hosts(false));
+        let mut want = all_hosts(false);
+        for (i, h) in HOSTS.iter().enumerate() {
+            swept(&mut s, h, "repo", 9 * DAY + 20);
+            want[i].1 = true;
+            assert_eq!(progress(&s), want);
+            swept(&mut s, h, "user", 9 * DAY + 30);
+            want[i].2 = true;
+            assert_eq!(progress(&s), want);
+        }
+        assert_eq!(want, all_hosts(true));
+        // A clock set back again after the restore: what ran since counts.
+        swept(&mut s, "ga", "repo", 1);
+        assert_eq!(progress(&s), want);
+    }
+
+    /// The pass a restart may resume never comes from the backup, whatever
+    /// the clock at the restore says; one begun since the restore does.
+    #[test]
+    fn no_pass_of_the_backup_is_resumed_whatever_the_clocks() {
+        for now in [1, 9 * DAY, 10 * DAY + 5, 11 * DAY] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = restored(dir.path(), 10 * DAY, now);
+            for h in HOSTS {
+                assert_eq!(s.unfinished_repo_sweep(&hid(h)).unwrap(), None, "{h} {now}");
+            }
+            let w = s
+                .begin_sweep(&hid("ga"), "sync", "repo", UnixMillis(now))
+                .unwrap();
+            assert_eq!(
+                s.unfinished_repo_sweep(&hid("ga")).unwrap(),
+                Some((w, UnixMillis(now)))
+            );
+        }
+    }
+
+    /// The last sweep and pass times reported after a restore are never the
+    /// backup's: none until a new sweep finishes, then that sweep's.
+    #[test]
+    fn the_sweep_times_after_a_restore_are_not_the_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 9 * DAY;
+        let mut s = restored(dir.path(), 10 * DAY, now);
+        let times = |s: &Store| {
+            let h = s.perm_facts(&p("alice")).unwrap().hosts[&hid("ga")].clone();
+            let f = s.perm_freshness().unwrap()[&hid("ga")].clone();
+            let t = (h.last_repo_sweep, h.pass_started, h.pass_finished);
+            assert_eq!(t, (f.last_repo_sweep, f.pass_started, f.pass_finished));
+            t
+        };
+        assert_eq!(times(&s), (None, None, None));
+        swept(&mut s, "ga", "repo", now + 7);
+        let at = Some(UnixMillis(now + 7));
+        assert_eq!(times(&s), (at, at, Some(UnixMillis(now + 8))));
+    }
+
+    /// Puts the store at `path` back to schema 22, as the version before
+    /// the floor left it after a restore.
+    fn before_the_floor(path: &Path) {
+        let c = Connection::open(path).unwrap();
+        c.execute_batch(
+            "DELETE FROM store_meta WHERE key = 'restored_sweep_floor';
+             UPDATE schema_version SET version = 22",
+        )
+        .unwrap();
+    }
+
+    /// A store restored by a version without the floor: what the backup can
+    /// hold (sweeps begun up to the later of the restore and the time the
+    /// backup was taken) stops counting, so a store that was wrongly ready
+    /// is not ready until one new sweep and round per host.
+    #[test]
+    fn an_older_store_restored_with_the_clock_behind_is_not_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = default_path(dir.path());
+        drop(restored(dir.path(), 10 * DAY, 9 * DAY));
+        before_the_floor(&path);
+        let mut s = Store::open(&path).unwrap();
+        assert_eq!(progress(&s), all_hosts(false));
+        assert_eq!(s.unfinished_repo_sweep(&hid("ga")).unwrap(), None);
+        for h in HOSTS {
+            swept(&mut s, h, "repo", 9 * DAY + 20);
+            swept(&mut s, h, "user", 9 * DAY + 20);
+        }
+        assert_eq!(progress(&s), all_hosts(true));
+        // Opened again: the floor is not computed a second time.
+        drop(s);
+        assert_eq!(progress(&Store::open(&path).unwrap()), all_hosts(true));
+    }
+
+    /// An older store that resynced after its restore stays ready through
+    /// the upgrade, whether the clock was right at the restore or behind.
+    #[test]
+    fn an_older_store_that_resynced_long_ago_stays_ready() {
+        for now in [11 * DAY, 9 * DAY] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = default_path(dir.path());
+            let mut s = restored(dir.path(), 10 * DAY, now);
+            for h in HOSTS {
+                swept(&mut s, h, "repo", 12 * DAY);
+                swept(&mut s, h, "user", 12 * DAY);
+            }
+            let open_pass = s
+                .begin_sweep(&hid("ga"), "sync", "repo", UnixMillis(13 * DAY))
+                .unwrap();
+            drop(s);
+            before_the_floor(&path);
+            let s = Store::open(&path).unwrap();
+            assert_eq!(progress(&s), all_hosts(true), "{now}");
+            assert_eq!(
+                s.unfinished_repo_sweep(&hid("ga")).unwrap(),
+                Some((open_pass, UnixMillis(13 * DAY)))
+            );
+        }
+    }
+
+    /// An older store that no longer says when its backup was taken is not
+    /// ready until new sweeps; one that was never restored gets no floor
+    /// and keeps its sweeps.
+    #[test]
+    fn an_older_store_without_the_backups_time_or_a_restore() {
+        for detail in [None, Some("not json"), Some("{}")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = default_path(dir.path());
+            let mut s = restored(dir.path(), 10 * DAY, 11 * DAY);
+            swept(&mut s, "ga", "repo", 12 * DAY);
+            match detail {
+                None => s.conn.execute("DELETE FROM alert", []),
+                Some(d) => s.conn.execute("UPDATE alert SET detail = ?1", [d]),
+            }
+            .unwrap();
+            drop(s);
+            before_the_floor(&path);
+            let mut s = Store::open(&path).unwrap();
+            assert_eq!(progress(&s), all_hosts(false), "{detail:?}");
+            swept(&mut s, "ga", "repo", 13 * DAY);
+            assert!(progress(&s)[0].1, "{detail:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = default_path(dir.path());
+        let mut s = open(dir.path());
+        swept(&mut s, "ga", "repo", 5);
+        drop(s);
+        before_the_floor(&path);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.restore_status().unwrap(), None);
+        assert_eq!(
+            s.perm_facts(&p("alice")).unwrap().hosts[&hid("ga")].last_repo_sweep,
+            Some(UnixMillis(5))
+        );
+    }
+
+    /// A restored store whose floor is gone counts no sweep at all.
+    #[test]
+    fn a_restored_store_without_its_floor_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = restored(dir.path(), 10 * DAY, 11 * DAY);
+        swept(&mut s, "ga", "repo", 12 * DAY);
+        s.begin_sweep(&hid("ga"), "sync", "repo", UnixMillis(12 * DAY))
+            .unwrap();
+        s.conn
+            .execute(
+                "DELETE FROM store_meta WHERE key = 'restored_sweep_floor'",
+                [],
+            )
+            .unwrap();
+        assert!(s.restore_status().is_err());
+        assert_eq!(s.unfinished_repo_sweep(&hid("ga")).unwrap(), None);
+        assert_eq!(
+            s.perm_facts(&p("alice")).unwrap().hosts[&hid("ga")].last_repo_sweep,
+            None
+        );
     }
 
     /// An online backup taken while a writer commits opens and passes
