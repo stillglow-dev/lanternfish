@@ -16,10 +16,15 @@
 //! # What holds
 //!
 //! - **The request is the whole truth.** It names every commit that is to have
-//!   precise data. A commit that is not in it has no row in the generation
-//!   that is published, whatever the one before had: if nothing else changed
-//!   since the base, an overlay is written for that alone. Without a request
-//!   there is no commit.
+//!   precise data, and of each the prepared file by its content hash and what
+//!   the store has for the commit now. A commit that is not in it has no row in
+//!   the generation that is published, whatever the one before had: if nothing
+//!   else changed since the base, an overlay is written for that alone.
+//!   Without a request there is no commit.
+//! - **The caller makes the request anew from the store for each publish.** A
+//!   [`Staged`] value is good for one, which takes it. After that the commit is
+//!   asked for by its [`Expected`] file, and only as that of what the store has
+//!   now: a file that was made from anything else gives no row.
 //! - **A file is verified before a row names it**, where the table will look
 //!   for it. One that fails costs its own commit the row; the operator is told
 //!   and the rest is published.
@@ -42,37 +47,83 @@
 //!
 //! # What is removed
 //!
-//! A staged file goes once a generation that names it is published, or one
-//! whose request does not have its commit; only files that were staged before
-//! that publish began. Links go with their segment. All of it is regular files
-//! of the exact names above, and the staging directory itself when it is
-//! empty.
+//! A publish removes a staged file in two cases only:
+//!
+//! - it linked the file into the segment, the segment's table names it and the
+//!   generation is published;
+//! - the request says that it is given up ([`Request::give_up`]), because its
+//!   commit is no longer served or its index was withdrawn.
+//!
+//! In both only the very file that was linked or was there then: one that was
+//! staged again under its name since stays. Any other staged file is left
+//! alone, whatever its age, also one that the base has already: that is for
+//! the caller to give up. So is one that a process staged which has ended. A
+//! publish without a request touches nothing that is staged.
+//!
+//! What else removes from the staging directory cannot lose wanted work:
+//!
+//! - garbage collection, the cleanup before a build and the first build in a
+//!   directory take what killed writers left, by its temporary name: no
+//!   [`Staged`] value was given for it, and one who is writing holds the lock;
+//! - `nav strip` takes that and the files that a live segment's table names
+//!   and has whole: a publish that asks for one links it from there.
+//!
+//! Links go with their segment. All of it is regular files of the exact names
+//! above, and the staging directory itself when it is empty.
 //!
 //! # The lock
 //!
 //! Staging holds a lock on the staging directory and not the writer lock, so
 //! that it never turns a writer away. Whoever removes staged files takes it
 //! too; when it is held for more than a moment, they are left to the next
-//! writer. No one waits for it under the publish lock, which readers need. The
-//! directory is removed under it only, and one who waited sees that it is
-//! another by then.
+//! publish. No one waits for it under the publish lock, which readers need:
+//! there it is tried once. The directory is removed under it only, and one who
+//! waited sees that it is another by then.
+//!
+//! # Cost
+//!
+//! A file is read when it is staged and when it is first linked, and only its
+//! directory: `d` bytes, never its records. After that a [`Publisher`] knows it
+//! by its stamp, the one that a table knows its files by, and a publish that
+//! finds the stamp and the size as they were does not open it. For `C` commits
+//! with `F` files, of which `L` are not in the base and `U` were not yet
+//! verified by this publisher where they are, and with `I` indexes in all, a
+//! publish takes under the writer lock
+//!
+//! ```text
+//! calls          at most 8 * F lstat, L link, U open
+//! bytes read     U * d + 2 * (the base's table, in an update)
+//! bytes written  T = 128 + 76 * C + 48 * F + 64 * I, the new table
+//! ```
+//!
+//! so that an update which adds one commit reads one file's directory. After a
+//! start each file is read once more, as nothing is known of any.
+//!
+//! The making and the removal of links change a file's `ctime`, which is in the
+//! stamp. So what this publish linked is known by its stamp after the publish,
+//! if device, inode, size and time of the last write are still those that were
+//! verified. A write in place during the publish that puts that time back is
+//! not seen here. It is when a table is asked for the file: that verifies by
+//! itself before anything is served.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 
 use super::Prepared;
-use super::prepared::{EXTENSION, Temp, WriteError, Written, temp_in, temp_name};
+use super::prepared::{EXTENSION, Stamp, Temp, WriteError, Written, temp_in, temp_name};
 use super::table::{
     self, Linked, LogKind, OperatorOnly, Produced, Row, Segment, TABLE_FILE, TableFile, told,
+    told_of,
 };
-use crate::locks::{PUBLISH_LOCK_PAUSE, PUBLISH_WAIT};
+use crate::locks::{PUBLISH_LOCK_PAUSE, PUBLISH_WAIT, PublishMode};
 use crate::snapshot::{SnapshotRecord, fsync};
 use crate::update::test_fault;
 
@@ -94,14 +145,63 @@ fn not_written(why: impl fmt::Display) -> OperatorOnly {
     told(LogKind::ScipNotWritten, why)
 }
 
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(feature = "test-seams")]
+thread_local! {
+    static PAUSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static AT_BEGIN: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// How often this thread has waited for the staging directory (tests).
+#[cfg(feature = "test-seams")]
+pub fn pauses_for_test() -> u64 {
+    PAUSES.with(std::cell::Cell::get)
+}
+
+/// Run `what` once, in this thread's next publish, after its request was made
+/// and before the publish looks at anything of it (tests).
+#[cfg(feature = "test-seams")]
+pub fn at_begin_for_test(what: impl FnOnce() + 'static) {
+    AT_BEGIN.with(|at| at.set(Some(Box::new(what))));
+}
+
+/// Wait a little for the staging directory.
+fn pause() {
+    #[cfg(feature = "test-seams")]
+    PAUSES.with(|n| n.set(n.get() + 1));
+    std::thread::sleep(PUBLISH_LOCK_PAUSE);
+}
+
 // ----------------------------------------------------------------- staging
 
-/// Stages prepared files in one index directory and publishes them.
+/// Whether files can be hard-linked in the index directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Links {
+    /// Another had the staging directory, so it was not tried.
+    Unknown,
+    On,
+    /// It was tried and failed: until the next start.
+    Off,
+}
+
+/// Stages prepared files in one index directory and publishes them. There is
+/// one for a process and an index directory: it knows which files were
+/// verified.
 #[derive(Debug)]
 pub struct Publisher {
     dir: PathBuf,
     link: Link,
-    is_on: bool,
+    links: Mutex<Links>,
+    /// The files that were verified where a table names them, by name: the
+    /// binding, and the stamp that each had.
+    verified: Mutex<HashMap<String, ([u8; 32], Stamp)>>,
+    /// The staged files, by name, that a publish was done with and could not
+    /// remove.
+    pending: Mutex<HashMap<String, Stamp>>,
 }
 
 impl Publisher {
@@ -110,8 +210,12 @@ impl Publisher {
     /// until the next start: [`stage`](Self::stage) refuses, whatever is
     /// published has no table, and no repair is asked for. The operator is told
     /// here and not again.
+    ///
+    /// When another holds the staging directory for too long, nothing is known
+    /// yet. The operator is told, and each publish tries again until one could:
+    /// those that could not have no table and ask for a repair.
     pub fn start(dir: &Path) -> (Publisher, Option<OperatorOnly>) {
-        Publisher::start_with(dir, hard_link)
+        Publisher::start_with(dir, hard_link, PUBLISH_WAIT)
     }
 
     /// As [`start`](Self::start), with `link` in the place of the system's
@@ -121,71 +225,173 @@ impl Publisher {
         dir: &Path,
         link: fn(&Path, &Path) -> io::Result<()>,
     ) -> (Publisher, Option<OperatorOnly>) {
-        Publisher::start_with(dir, link)
+        Publisher::start_with(dir, link, PUBLISH_WAIT)
     }
 
-    fn start_with(dir: &Path, link: Link) -> (Publisher, Option<OperatorOnly>) {
-        let probed = probe(dir, link).context("a file cannot be hard-linked");
+    /// As [`start_linking_with_for_test`](Self::start_linking_with_for_test),
+    /// without waiting for the staging directory (tests).
+    #[cfg(feature = "test-seams")]
+    pub fn start_at_once_for_test(
+        dir: &Path,
+        link: fn(&Path, &Path) -> io::Result<()>,
+    ) -> (Publisher, Option<OperatorOnly>) {
+        Publisher::start_with(dir, link, Duration::ZERO)
+    }
+
+    fn start_with(dir: &Path, link: Link, wait: Duration) -> (Publisher, Option<OperatorOnly>) {
         let publisher = Publisher {
             dir: dir.to_path_buf(),
             link,
-            is_on: probed.is_ok(),
+            links: Mutex::new(Links::Unknown),
+            verified: Mutex::default(),
+            pending: Mutex::default(),
         };
-        (
-            publisher,
-            probed.err().map(|e| not_written(format!("{e:#}"))),
-        )
+        let (_, event) = publisher.probed(wait);
+        (publisher, event)
     }
 
-    /// Write `prepared` into the staging directory, synced and under its name.
-    /// `produced` is what it was made from, for operators. It waits for others
-    /// that stage or clean up.
+    /// Whether files can be linked, tried now if it is not known; and what the
+    /// operator is told of that.
+    fn probed(&self, wait: Duration) -> (Links, Option<OperatorOnly>) {
+        let mut links = lock(&self.links);
+        if *links != Links::Unknown {
+            return (*links, None);
+        }
+        let event = match probe(&self.dir, self.link, wait) {
+            Ok(true) => {
+                *links = Links::On;
+                None
+            }
+            Ok(false) => Some(not_written(
+                "the staging directory is in use: whether a file can be hard-linked is not known",
+            )),
+            Err(e) => {
+                *links = Links::Off;
+                let e = e.context("a file cannot be hard-linked");
+                Some(not_written(format!("{e:#}")))
+            }
+        };
+        (*links, event)
+    }
+
+    /// Write `prepared` into the staging directory, synced and under its name,
+    /// and verify it there. `produced` is what it was made from. It waits for
+    /// others that stage or clean up.
     pub fn stage(&self, prepared: &Prepared, produced: Produced) -> Result<Staged, StageError> {
-        if !self.is_on {
+        if *lock(&self.links) == Links::Off {
             return Err(StageError::Off);
         }
-        let staging = Staging::make(&self.dir).map_err(WriteError::Io)?;
-        let written = prepared.write_file(&staging.path)?;
+        let failed = |why: &dyn fmt::Display| {
+            let of = (&prepared.repo, &prepared.commit);
+            told(LogKind::Staged, format!("{:?} at {:?}: {why}", of.0, of.1))
+        };
+        let staging = Staging::make(&self.dir, PUBLISH_WAIT)
+            .map_err(|e| StageError::Write(failed(&format!("{e:#}"))))?
+            .ok_or_else(|| StageError::Write(failed(&"the staging directory is in use")))?;
+        let written = prepared.write_file(&staging.path).map_err(|e| match &e {
+            WriteError::TooLarge => StageError::TooLarge(failed(&e)),
+            WriteError::Io(_) => StageError::Write(failed(&e)),
+        })?;
+        let row = Row::of(prepared, &written, produced);
+        let there = Segment::base(&staging.path);
+        for file in row.distinct_files() {
+            table::verify(&there, &row, &file).map_err(|e| StageError::Write(failed(&e)))?;
+        }
         test_fault("scip_staged");
         Ok(Staged {
-            row: Row::of(prepared, &written, produced),
+            expected: Expected { row },
             written,
         })
     }
 
-    /// `commits` are all that are to have precise data in the generation that
-    /// is published with this, each once.
-    pub fn request<'a>(&'a self, commits: &'a [Staged]) -> Request<'a> {
+    /// What a build or an update is to publish, to be filled with every commit
+    /// that is to have precise data. It is made anew from the store for each
+    /// publish.
+    pub fn request(&self) -> Request<'_> {
         Request {
             publisher: self,
-            commits,
+            asked: Vec::new(),
+            given_up: HashMap::new(),
         }
+    }
+
+    /// The stamp of `file` of `row`, where it is linked for `segment`. It is
+    /// verified in full unless it is, by its stamp, the one that was.
+    fn check(&self, segment: &Segment, row: &Row, file: &TableFile) -> Result<Stamp, String> {
+        if let Some(stamp) = table::stamp_of(segment, file)
+            && self.is_verified(row, file, &stamp)
+        {
+            return Ok(stamp);
+        }
+        let stamp = table::verify(segment, row, file)?;
+        self.set_verified(row, file, stamp);
+        Ok(stamp)
+    }
+
+    fn is_verified(&self, row: &Row, file: &TableFile, stamp: &Stamp) -> bool {
+        lock(&self.verified).get(&file.file_name()) == Some(&(row.binding(), *stamp))
+    }
+
+    fn set_verified(&self, row: &Row, file: &TableFile, stamp: Stamp) {
+        lock(&self.verified).insert(file.file_name(), (row.binding(), stamp));
     }
 }
 
-/// Why nothing was staged.
-#[derive(Debug, thiserror::Error)]
+/// Why nothing was staged. What is to be said of it is for the operator, so it
+/// has no `Display` and is no `Error`, and `Debug` shows nothing:
+///
+/// ```compile_fail,E0277
+/// use lanternfish_index::scip::publish::StageError;
+/// fn told(e: StageError) -> String {
+///     format!("{e}")
+/// }
+/// ```
 pub enum StageError {
-    /// Precise data is off since [`Publisher::start`].
-    #[error("precise data is off until the next start")]
+    /// Precise data is off until the next start: see [`Publisher::start`].
     Off,
-    #[error(transparent)]
-    Write(#[from] WriteError),
+    /// The prepared file would be too large: another try is of no use.
+    TooLarge(OperatorOnly),
+    /// It could not be written.
+    Write(OperatorOnly),
 }
 
-/// A commit whose prepared file was staged. It stays good after the staged
-/// file is gone, for as long as every generation is published with it. `Debug`
-/// shows nothing of it.
-#[derive(Clone, PartialEq, Eq)]
+impl fmt::Debug for StageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StageError(..)")
+    }
+}
+
+/// A commit whose prepared file was staged, for one publish: a [`Request`]
+/// takes it. It cannot be copied, so that it is not at hand once its index was
+/// withdrawn:
+///
+/// ```compile_fail,E0599
+/// use lanternfish_index::scip::publish::Staged;
+/// fn twice(staged: &Staged) -> Staged {
+///     staged.clone()
+/// }
+/// ```
+///
+/// `Debug` shows nothing of it.
 pub struct Staged {
-    row: Row,
+    expected: Expected,
     written: Written,
 }
 
 impl Staged {
-    /// The file. For the operator's log only.
-    pub fn written(&self) -> &Written {
-        &self.written
+    /// Which file it is, for the publishes after the one that takes this.
+    pub fn expected(&self) -> Expected {
+        self.expected.clone()
+    }
+
+    /// What was written.
+    pub fn written(&self) -> OperatorOnly {
+        let w = &self.written;
+        let text = format!(
+            "{} bytes, {} files without labels, {} steps",
+            w.bytes, w.not_stored, w.steps
+        );
+        told_of(LogKind::Staged, &w.name, text)
     }
 }
 
@@ -195,22 +401,106 @@ impl fmt::Debug for Staged {
     }
 }
 
-/// What a build or an update is to publish: see [`Publisher::request`].
-#[derive(Debug, Clone, Copy)]
+/// The identity of a commit's prepared file: the hash of its content, and what
+/// it was made from. It says nothing of whether the commit is still to have
+/// it: that is for the store, each time ([`Request::again`]). `Debug` shows
+/// nothing of it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Expected {
+    row: Row,
+}
+
+impl fmt::Debug for Expected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Expected").finish_non_exhaustive()
+    }
+}
+
+/// What a build or an update is to publish, which takes it: see
+/// [`Publisher::request`].
+///
+/// **The caller makes it anew from the store for each publish.** With each
+/// commit it says what the store has for it `now`, which it reads for this
+/// request: a file that was made from something else is left out, and the
+/// commit is to be prepared again. A commit for which the store has nothing any
+/// more has no `now`, and is not to be in the request.
+///
+/// A publish that fails has taken it too. The files are still staged then, and
+/// the next request asks for them by what is [`Expected`].
+#[derive(Debug)]
+#[must_use = "it is to be published"]
 pub struct Request<'a> {
     publisher: &'a Publisher,
-    commits: &'a [Staged],
+    asked: Vec<Asked>,
+    /// The staged files that are given up, by name, as they were then.
+    given_up: HashMap<String, Stamp>,
+}
+
+#[derive(Debug)]
+struct Asked {
+    row: Row,
+    /// It was made from what the store has now.
+    is_current: bool,
+}
+
+impl Request<'_> {
+    /// Ask for a commit that was staged for this publish.
+    pub fn staged(self, staged: Staged, now: &Produced) -> Self {
+        self.again(&staged.expected, now)
+    }
+
+    /// Ask for a commit whose file was staged before: it is linked from where
+    /// it is, in the staging directory or in a segment of the generation that
+    /// is replaced.
+    pub fn again(mut self, expected: &Expected, now: &Produced) -> Self {
+        self.asked.push(Asked {
+            row: expected.row.clone(),
+            is_current: expected.row.is_made_from(now),
+        });
+        self
+    }
+
+    /// The staged file is no longer wanted: its commit is not served any more,
+    /// its index was withdrawn, or the generation that is live has the file. It
+    /// is removed once this is published, unless this asks for it too and it
+    /// could not be published. One that is staged after this call stays.
+    pub fn give_up(mut self, expected: &Expected) -> Self {
+        let staging = self.publisher.dir.join(STAGING_DIR);
+        for file in expected.row.distinct_files() {
+            let name = file.file_name();
+            if is_dir(&staging)
+                && let Some(stamp) = stamp_at(&staging.join(&name))
+            {
+                self.given_up.insert(name, stamp);
+            }
+        }
+        self
+    }
 }
 
 /// What became of a [`Request`] in a generation that was published. It is for
-/// whoever publishes, and no answer may depend on it.
-#[derive(Debug, Default)]
+/// whoever publishes, and no answer may depend on it: it has no `Display` and
+/// no `Serialize`, and `Debug` shows nothing.
+///
+/// ```compile_fail,E0277
+/// use lanternfish_index::scip::publish::Published;
+/// fn told(published: Published) -> String {
+///     serde_json::to_string(&published).unwrap()
+/// }
+/// ```
+#[derive(Default)]
 #[must_use = "an operator is to be told"]
 pub struct Published {
     /// For the operator's log.
     pub events: Vec<OperatorOnly>,
     /// Whether another publish could do better.
     pub repair: Option<Repair>,
+}
+
+impl fmt::Debug for Published {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Published").finish_non_exhaustive()
+    }
 }
 
 /// That another publish of the same commits is wanted. `Debug` does not show
@@ -221,9 +511,9 @@ pub struct Repair {
 }
 
 impl Repair {
-    /// The commits of the request, by their place in it, whose file is bad or
-    /// gone: a repair has nothing to link for them until they are prepared and
-    /// staged again.
+    /// The commits of the request, by the order in which they were asked for,
+    /// whose file is bad, gone or not of what the store has: a repair has
+    /// nothing to link for them until they are prepared and staged again.
     pub fn stage_again(&self) -> &[usize] {
         &self.stage_again
     }
@@ -233,6 +523,12 @@ impl fmt::Debug for Repair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Repair").finish_non_exhaustive()
     }
+}
+
+/// The stamp of the regular file at `path`; none when there is none.
+fn stamp_at(path: &Path) -> Option<Stamp> {
+    let about = fs::symlink_metadata(path).ok()?;
+    about.is_file().then(|| Stamp::of(&about))
 }
 
 /// Whether there is a directory at `path`, and not a link to one.
@@ -249,22 +545,25 @@ struct Staging {
 }
 
 impl Staging {
-    /// That of `dir`, made if it is not there. It waits for whoever has it.
-    fn make(dir: &Path) -> anyhow::Result<Staging> {
+    /// That of `dir`, made if it is not there. None when another has it for
+    /// longer than `wait`.
+    fn make(dir: &Path, wait: Duration) -> anyhow::Result<Option<Staging>> {
         let path = dir.join(STAGING_DIR);
-        let until = Instant::now() + PUBLISH_WAIT;
-        while Instant::now() < until {
+        let until = Instant::now() + wait;
+        loop {
             match fs::create_dir(&path) {
                 Ok(()) => fsync(dir)?,
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
             }
             if let Some(staging) = Staging::take(&path)? {
-                return Ok(staging);
+                return Ok(Some(staging));
             }
-            std::thread::sleep(PUBLISH_LOCK_PAUSE);
+            if Instant::now() >= until {
+                return Ok(None);
+            }
+            pause();
         }
-        bail!("{} is in use", path.display())
     }
 
     /// The directory at `path`; none when another has it or it is gone. A link
@@ -304,11 +603,15 @@ impl Drop for Staging {
 }
 
 /// Link one scratch file in the staging directory of `dir` and remove both.
-/// What a kill leaves has a name that cleanup knows.
-fn probe(dir: &Path, link: Link) -> anyhow::Result<()> {
+/// What a kill leaves has a name that cleanup knows. False when another has the
+/// directory for longer than `wait`, and nothing was tried.
+fn probe(dir: &Path, link: Link, wait: Duration) -> anyhow::Result<bool> {
     fs::create_dir_all(dir)?;
-    let staging = Staging::make(dir)?;
-    Ok(probe_in(&staging.path, link)?)
+    let Some(staging) = Staging::make(dir, wait)? else {
+        return Ok(false);
+    };
+    probe_in(&staging.path, link)?;
+    Ok(true)
 }
 
 fn probe_in(staging: &Path, link: Link) -> io::Result<()> {
@@ -344,23 +647,34 @@ fn name_of(path: &Path) -> String {
 }
 
 /// Remove `files` and what killed writers left from the staging directory of
-/// `dir`, and the directory if nothing is left. Those that were removed. When
-/// another stages for longer than `wait`, nothing is.
-fn remove_staged(dir: &Path, files: Vec<PathBuf>, wait: Duration) -> anyhow::Result<Vec<PathBuf>> {
+/// `dir`, and the directory if nothing is left. Of a file that comes with a
+/// stamp only the very one: another may have been staged under its name since.
+/// Those that were removed; none when another has the directory for longer than
+/// `wait`, and nothing was.
+fn remove_staged(
+    dir: &Path,
+    files: Vec<(PathBuf, Option<Stamp>)>,
+    wait: Duration,
+) -> anyhow::Result<Option<Vec<PathBuf>>> {
     let mut removed = Vec::new();
     let path = dir.join(STAGING_DIR);
     let until = Instant::now() + wait;
     let _staging = loop {
         if !is_dir(&path) {
-            return Ok(removed);
+            return Ok(Some(removed));
         }
         match Staging::take(&path)? {
             Some(staging) => break staging,
-            None if Instant::now() < until => std::thread::sleep(PUBLISH_LOCK_PAUSE),
-            None => return Ok(removed),
+            None if Instant::now() < until => pause(),
+            None => return Ok(None),
         }
     };
-    for path in staged_in(dir, true)?.into_iter().chain(files) {
+    let left = staged_in(dir, true)?.into_iter().map(|path| (path, None));
+    for (path, stamp) in left.chain(files) {
+        let is_it = |stamp: Stamp| stamp_at(&path).is_some_and(|s| s.is_but_for_links(&stamp));
+        if !stamp.is_none_or(is_it) {
+            continue;
+        }
         match fs::remove_file(&path) {
             Ok(()) => removed.push(path),
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -368,19 +682,22 @@ fn remove_staged(dir: &Path, files: Vec<PathBuf>, wait: Duration) -> anyhow::Res
         }
         test_fault("scip_staged_removed");
     }
-    Ok(removed)
+    Ok(Some(removed))
 }
 
-/// Remove what killed writers left in the staging directory. What is staged
-/// may be for the publish that comes. Garbage that cannot be removed is no
-/// reason to stop a writer: the next one tries again. It does not wait: the
-/// caller holds the publish lock.
+/// Remove what killed writers left in the staging directory, and nothing that
+/// was staged: that is work which someone may want. What is left has a
+/// temporary name, and no one is writing it, as that takes the lock. Garbage
+/// that cannot be removed is no reason to stop a writer: the next one tries
+/// again. It does not wait: the caller holds the publish lock.
 pub(crate) fn clean_staging(dir: &Path) {
     let _ = remove_staged(dir, Vec::new(), Duration::ZERO);
 }
 
 /// As [`clean_staging`], and every staged file that a live segment of `rec`
-/// has whole and names. The names of those removed.
+/// names and has whole. No work is lost with it: the caller holds the writer
+/// lock, so the segment stays, and a publish finds the file there. The names of
+/// those removed.
 pub(crate) fn strip_staging(
     dir: &Path,
     rec: Option<&SnapshotRecord>,
@@ -392,7 +709,8 @@ pub(crate) fn strip_staging(
         _ => HashSet::new(),
     };
     staged.retain(|p| done.contains(&name_of(p)));
-    let removed = remove_staged(dir, staged, A_MOMENT)?;
+    let staged = staged.into_iter().map(|path| (path, None)).collect();
+    let removed = remove_staged(dir, staged, A_MOMENT)?.unwrap_or_default();
     Ok(removed.iter().map(|p| name_of(p)).collect())
 }
 
@@ -402,16 +720,26 @@ pub(crate) fn strip_staging(
 /// of the publish.
 pub(crate) struct Run<'a> {
     dir: &'a Path,
-    link: Link,
+    /// Who asks; none without a request, and then nothing is done.
+    publisher: Option<&'a Publisher>,
+    /// How long it may wait for the staging directory.
+    wait: Duration,
     /// The rows that a table can have, each with its place in the request.
     rows: Vec<(usize, Row)>,
-    /// The names of the files of every commit of the request.
-    wanted: HashSet<String>,
-    /// What was staged when the publish began.
-    staged: Vec<PathBuf>,
+    /// The names of the files that the request asks for.
+    asked: HashSet<String>,
+    given_up: HashMap<String, Stamp>,
+    /// The staged files that were linked into the segment, by name.
+    linked: HashMap<String, Stamp>,
+    /// Where each file that was found good is, and what it was then.
+    good: Vec<(PathBuf, String, Stamp)>,
     /// The names of the files that the new generation's table names.
     named: HashSet<String>,
-    out: Published,
+    events: Vec<OperatorOnly>,
+    /// Another publish could do better.
+    repair: bool,
+    /// The commits that are to be staged again for that.
+    stage_again: Vec<usize>,
 }
 
 /// Why a file is not where a table could name it.
@@ -424,27 +752,66 @@ struct Miss {
 }
 
 impl<'a> Run<'a> {
-    /// The caller holds the writer lock of `dir`.
-    pub(crate) fn begin(dir: &'a Path, request: Option<Request<'_>>) -> Run<'a> {
-        let commits = request.map_or(&[][..], |r| r.commits);
-        let files = |row: &Row| row.distinct_files().into_iter().map(|f| f.file_name());
+    /// The caller holds the writer lock of `dir`, and the publish lock too when
+    /// `mode` says so: then nothing here waits.
+    pub(crate) fn begin(dir: &'a Path, request: Option<Request<'a>>, mode: PublishMode) -> Run<'a> {
+        #[cfg(feature = "test-seams")]
+        if let Some(what) = AT_BEGIN.with(std::cell::Cell::take) {
+            what();
+        }
         let mut run = Run {
             dir,
-            link: request.map_or(hard_link, |r| r.publisher.link),
+            publisher: None,
+            wait: match mode {
+                PublishMode::Acquire => A_MOMENT,
+                PublishMode::CallerHeld => Duration::ZERO,
+            },
             rows: Vec::new(),
-            wanted: commits.iter().flat_map(|c| files(&c.row)).collect(),
-            // What cannot be listed is not removed.
-            staged: staged_in(dir, false).unwrap_or_default(),
+            asked: HashSet::new(),
+            given_up: HashMap::new(),
+            linked: HashMap::new(),
+            good: Vec::new(),
             named: HashSet::new(),
-            out: Published::default(),
+            events: Vec::new(),
+            repair: false,
+            stage_again: Vec::new(),
         };
-        if request.is_some_and(|r| r.publisher.is_on) {
-            let all: Vec<Row> = commits.iter().map(|c| c.row.clone()).collect();
-            let (fit, left_out) = table::fit(&all);
-            run.rows = fit.into_iter().map(|(n, _)| (n, all[n].clone())).collect();
-            run.out.events.extend(left_out);
+        let Some(request) = request else {
+            return run;
+        };
+        run.publisher = Some(request.publisher);
+        run.given_up = request.given_up;
+        let names = request.asked.iter().filter(|a| a.is_current);
+        let names = names.flat_map(|a| a.row.distinct_files());
+        run.asked = names.map(|f| f.file_name()).collect();
+        if request.asked.is_empty() {
+            return run;
+        }
+        let (links, event) = request.publisher.probed(run.wait);
+        run.events.extend(event);
+        run.repair = links == Links::Unknown;
+        if links == Links::On {
+            run.ask(&request.asked);
         }
         run
+    }
+
+    /// Take the rows that a table can have.
+    fn ask(&mut self, asked: &[Asked]) {
+        let all: Vec<Row> = asked.iter().map(|a| a.row.clone()).collect();
+        let (fit, left_out) = table::fit(&all);
+        self.events.extend(left_out);
+        let mut lines = Vec::new();
+        for (n, _) in fit {
+            if asked[n].is_current {
+                self.rows.push((n, all[n].clone()));
+                continue;
+            }
+            lines.push(all[n].line("left out: the store has something else by now"));
+            self.repair = true;
+            self.stage_again.push(n);
+        }
+        self.events.extend(table::left_out(lines));
     }
 
     fn name(&mut self, rows: &[Row]) {
@@ -455,17 +822,17 @@ impl<'a> Run<'a> {
     /// Whether a generation that is `base` alone has the table that was asked
     /// for, and good files: then nothing is to be written.
     pub(crate) fn is_served_by(&mut self, base: &Segment) -> bool {
-        if self.rows.is_empty() {
+        let Some(publisher) = self.publisher.filter(|_| !self.rows.is_empty()) else {
             // Any table that is there, on or off, is not what was asked for.
             return match fs::symlink_metadata(base.dir().join(TABLE_FILE)) {
                 Ok(about) => !about.is_file(),
                 Err(e) => e.kind() == ErrorKind::NotFound,
             };
-        }
+        };
         let rows: Vec<Row> = self.rows.iter().map(|(_, row)| row.clone()).collect();
         let good = |row: &Row| {
             let mut files = row.distinct_files().into_iter();
-            files.all(|f| table::verify(base, row, &f).is_ok())
+            files.all(|f| publisher.check(base, row, &f).is_ok())
         };
         let served = table::is_of(base, &rows) && rows.iter().all(good);
         if served {
@@ -478,17 +845,17 @@ impl<'a> Run<'a> {
     /// index files are written and nothing names it yet. `replaced` is the
     /// generation before.
     pub(crate) fn put(&mut self, segment: &Segment, replaced: Option<&SnapshotRecord>) {
-        if self.rows.is_empty() {
+        let Some(publisher) = self.publisher.filter(|_| !self.rows.is_empty()) else {
             return;
-        }
+        };
         let sources = self.sources(segment, replaced);
-        let (mut kept, mut lines, mut gone) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut kept, mut lines) = (Vec::new(), Vec::new());
         let mut failed = None;
-        for (n, row) in &self.rows {
+        for (n, row) in std::mem::take(&mut self.rows) {
             let mut files = Vec::new();
             let mut miss = None;
             for file in row.distinct_files() {
-                match self.place(segment, &sources, row, &file) {
+                match self.place(publisher, segment, &sources, &row, &file) {
                     Ok(file) => files.push(file),
                     Err(why) => {
                         miss = Some(why);
@@ -501,7 +868,8 @@ impl<'a> Run<'a> {
                 continue;
             };
             if miss.is_gone {
-                gone.push(*n);
+                self.repair = true;
+                self.stage_again.push(n);
             }
             if miss.link {
                 failed.get_or_insert(miss.why);
@@ -512,35 +880,32 @@ impl<'a> Run<'a> {
                 let _ = fs::remove_file(segment.dir().join(file.file_name()));
             }
         }
-        self.out.events.extend(table::left_out(lines));
+        self.events.extend(table::left_out(lines));
         if failed.is_none() && !kept.is_empty() {
             match table::write(segment, &kept) {
                 Ok(event) => {
-                    self.out.events.extend(event);
+                    self.events.extend(event);
                     self.name(&kept);
                     test_fault("scip_table_written");
                 }
                 Err(e) => failed = Some(e.to_string()),
             }
         }
-        if failed.is_some() || !gone.is_empty() {
-            self.out.repair = Some(Repair { stage_again: gone });
-        }
         if let Some(why) = failed {
+            self.repair = true;
             // One that was renamed and could not be synced.
             let path = segment.dir().join(TABLE_FILE);
             if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
                 let _ = fs::remove_file(&path);
             }
-            self.out.events.push(not_written(why));
+            self.events.push(not_written(why));
         }
     }
 
     /// Whether a repair finds `file` among the staged ones.
     fn is_staged(&self, file: &TableFile) -> bool {
         let staging = self.dir.join(STAGING_DIR);
-        let about = fs::symlink_metadata(staging.join(file.file_name()));
-        is_dir(&staging) && about.is_ok_and(|m| m.is_file())
+        is_dir(&staging) && stamp_at(&staging.join(file.file_name())).is_some()
     }
 
     /// The directories that files are linked from.
@@ -562,26 +927,49 @@ impl<'a> Run<'a> {
     }
 
     /// Have `file` of `row` where a table of `segment` can name it, verified
-    /// there.
+    /// there. Only a link that cannot be made of a regular file is of more
+    /// than this commit.
     fn place(
-        &self,
+        &mut self,
+        publisher: &Publisher,
         segment: &Segment,
         sources: &[PathBuf],
         row: &Row,
         file: &TableFile,
     ) -> Result<TableFile, Miss> {
+        let name = file.file_name();
         let mut why = "no file".to_string();
-        if segment.dir_of(Linked::Base).is_some() {
+        if let Some(dir) = segment.dir_of(Linked::Base) {
             let below = file.at(Linked::Base);
-            match table::verify(segment, row, &below) {
-                Ok(()) => return Ok(below),
+            match publisher.check(segment, row, &below) {
+                Ok(stamp) => {
+                    self.good.push((dir.join(&name), name, stamp));
+                    return Ok(below);
+                }
                 Err(e) => why = e,
             }
         }
         let here = file.at(Linked::Here);
-        let to = segment.dir().join(file.file_name());
+        let to = segment.dir().join(&name);
+        let staging = self.dir.join(STAGING_DIR);
         for source in sources {
-            match (self.link)(&source.join(file.file_name()), &to) {
+            let from = source.join(&name);
+            // Of the entry itself: a link to a file is none.
+            let before = match fs::symlink_metadata(&from) {
+                Ok(about) if about.is_file() => Stamp::of(&about),
+                Ok(_) => {
+                    why = "no regular file".into();
+                    continue;
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                    continue;
+                }
+                Err(e) => {
+                    why = e.to_string();
+                    continue;
+                }
+            };
+            match (publisher.link)(&from, &to) {
                 Ok(()) => test_fault("scip_linked"),
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
                     continue;
@@ -599,32 +987,78 @@ impl<'a> Run<'a> {
                     });
                 }
             }
-            match table::verify(segment, row, &here) {
-                Ok(()) => return Ok(here),
+            // The link itself has changed the stamp.
+            let known = table::stamp_of(segment, &here).filter(|after| {
+                publisher.is_verified(row, file, &before) && after.is_but_for_links(&before)
+            });
+            let stamp = match known {
+                Some(stamp) => Ok(stamp),
+                None => table::verify(segment, row, &here),
+            };
+            match stamp {
+                Ok(stamp) => {
+                    publisher.set_verified(row, file, stamp);
+                    if *source == staging {
+                        self.linked.insert(name.clone(), stamp);
+                    }
+                    self.good.push((to, name, stamp));
+                    return Ok(here);
+                }
                 Err(e) => why = e,
             }
             // This code's own link, just made.
             let _ = fs::remove_file(&to);
         }
         Err(Miss {
-            why: format!("{}: {why}", file.file_name()),
+            why: format!("{name}: {why}"),
             link: false,
             is_gone: true,
         })
     }
 
     /// The generation is published: remove the staged files that are done
-    /// with.
+    /// with, and no other.
     pub(crate) fn finish(mut self) -> Published {
-        let mut done = self.staged;
-        done.retain(|path| {
-            let name = name_of(path);
-            !self.wanted.contains(&name) || self.named.contains(&name)
-        });
-        if let Err(e) = remove_staged(self.dir, done, A_MOMENT) {
-            let event = told(LogKind::Staging, format!("{e:#}"));
-            self.out.events.push(event);
+        if let Some(publisher) = self.publisher {
+            if let Err(e) = self.remove_done(publisher) {
+                self.events.push(told(LogKind::Staging, format!("{e:#}")));
+            }
+            // Links were made and removed since, here and by the collection of
+            // garbage.
+            let mut verified = lock(&publisher.verified);
+            verified.retain(|name, _| self.asked.contains(name));
+            for (path, name, was) in &self.good {
+                let now = stamp_at(path).filter(|now| now.is_but_for_links(was));
+                if let (Some(now), Some((_, stamp))) = (now, verified.get_mut(name)) {
+                    *stamp = now;
+                }
+            }
         }
-        self.out
+        self.stage_again.sort_unstable();
+        Published {
+            events: self.events,
+            repair: self.repair.then_some(Repair {
+                stage_again: self.stage_again,
+            }),
+        }
+    }
+
+    fn remove_done(&mut self, publisher: &Publisher) -> anyhow::Result<()> {
+        let mut pending = lock(&publisher.pending);
+        pending.extend(self.given_up.drain());
+        let linked = self.linked.drain();
+        pending.extend(linked.filter(|(name, _)| self.named.contains(name)));
+        // What is asked for and could not be published is still wanted.
+        pending.retain(|name, _| !self.asked.contains(name) || self.named.contains(name));
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let staging = self.dir.join(STAGING_DIR);
+        let done = pending.iter();
+        let done = done.map(|(name, stamp)| (staging.join(name), Some(*stamp)));
+        if remove_staged(self.dir, done.collect(), self.wait)?.is_some() {
+            pending.clear();
+        }
+        Ok(())
     }
 }

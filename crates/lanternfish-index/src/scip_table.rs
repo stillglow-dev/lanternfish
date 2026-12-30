@@ -1,9 +1,10 @@
 //! The table: which prepared files serve which commits, for one segment.
 //!
 //! [`write`] puts it into a segment's directory as `scip.lfscip`,
-//! [`Table::open`] checks it, [`Table::commit`] checks and gives the files of
-//! one commit, and [`lookup`] answers from them as
-//! [`super::lookup`] does from memory, by the same deciding function.
+//! [`Table::serving`] opens and checks that of the segment that serves,
+//! [`Table::commit`] checks and gives the files of one commit, and
+//! [`lookup`] answers from them as [`super::lookup`] does from memory, by the
+//! same deciding function.
 //! [`publish`](super::publish) writes it when a segment is published.
 //!
 //! ```text
@@ -300,9 +301,11 @@ pub enum LogKind {
     /// Off, and to be told once: prepared files or a table could not be put
     /// in place ([`publish`](super::publish)).
     ScipNotWritten,
-    /// Staged files that are done with could not be removed. The next writer
+    /// Staged files that are done with could not be removed. The next publish
     /// tries again.
     Staging,
+    /// A prepared file was staged, or why it was not.
+    Staged,
 }
 
 impl LogKind {
@@ -319,6 +322,7 @@ impl LogKind {
             LogKind::Produced => "scip_produced",
             LogKind::ScipNotWritten => "scip_not_written",
             LogKind::Staging => "scip_staging",
+            LogKind::Staged => "scip_staged",
         }
     }
 }
@@ -331,7 +335,7 @@ pub(super) fn told(kind: LogKind, text: impl fmt::Display) -> OperatorOnly {
     })
 }
 
-fn told_of(kind: LogKind, name: &[u8; 32], text: impl fmt::Display) -> OperatorOnly {
+pub(super) fn told_of(kind: LogKind, name: &[u8; 32], text: impl fmt::Display) -> OperatorOnly {
     let mut told = told(kind, text);
     told.0.file = Some(file_name(name));
     told
@@ -683,6 +687,15 @@ impl Row {
         }
     }
 
+    /// Whether it was made from what `now` is of.
+    pub(super) fn is_made_from(&self, now: &Produced) -> bool {
+        self.produced == *now
+    }
+
+    pub(super) fn binding(&self) -> [u8; 32] {
+        self.binding
+    }
+
     /// A line of the operator's log about it. Quoted: a name is no line of the
     /// log.
     pub(super) fn line(&self, what: &str) -> String {
@@ -829,13 +842,20 @@ pub(super) fn is_of(segment: &Segment, rows: &[Row]) -> bool {
 
 /// Open `file` where it is linked for a table of `segment` and see that it is
 /// what a table may say of it, bound to what `row` is. The error is for the
-/// operator.
-pub(super) fn verify(segment: &Segment, row: &Row, file: &TableFile) -> Result<(), String> {
+/// operator. What is given back is of the file that was read.
+pub(super) fn verify(segment: &Segment, row: &Row, file: &TableFile) -> Result<Stamp, String> {
     let of = open_whole(segment, file).map_err(|fault| fault.text())?;
     match *of.binding() == row.binding {
-        true => Ok(()),
+        true => Ok(of.checked().0),
         false => Err(OTHER_COMMIT.into()),
     }
+}
+
+/// The stamp of `file` where it is linked for a table of `segment`; none when
+/// no regular file of its size is there. Nothing is opened.
+pub(super) fn stamp_of(segment: &Segment, file: &TableFile) -> Option<Stamp> {
+    let about = fs::symlink_metadata(path_of(segment, file)).ok()?;
+    (about.is_file() && about.len() == file.bytes).then(|| Stamp::of(&about))
 }
 
 /// `file` of a table of `segment`, whole.
@@ -1253,10 +1273,32 @@ impl From<OpenError> for Fault {
 }
 
 impl Table {
-    /// Open the table of `segment`. Of each prepared file that it names, a
-    /// regular file of the size that the table says is there, where its flag
-    /// says. What is in it is verified by [`Table::commit`].
-    pub fn open(segment: &Segment) -> Opened {
+    /// Open the table that serves the generation that `rec` records in the
+    /// index directory `dir`, which is that of [`Segment::serving`]. **It is
+    /// the only public way to a table:** that of any other segment may name an
+    /// index that was withdrawn since.
+    ///
+    /// Of each prepared file that it names, a regular file of the size that
+    /// the table says is there, where its flag says. What is in it is verified
+    /// by [`Table::commit`].
+    ///
+    /// ```compile_fail,E0624
+    /// use lanternfish_index::scip::table::{Opened, Segment, Table};
+    /// fn any(segment: &Segment) -> Opened {
+    ///     Table::open(segment)
+    /// }
+    /// ```
+    pub fn serving(dir: &Path, rec: &SnapshotRecord) -> Opened {
+        Table::open(&Segment::serving(dir, rec))
+    }
+
+    /// The table of any segment (tests).
+    #[cfg(feature = "test-seams")]
+    pub fn open_for_test(segment: &Segment) -> Opened {
+        Table::open(segment)
+    }
+
+    fn open(segment: &Segment) -> Opened {
         let checked = read(segment).and_then(|lookup| {
             lookup.each_file(|file| {
                 let bad = |why: &dyn fmt::Display| told_of(LogKind::File, &file.name, why);

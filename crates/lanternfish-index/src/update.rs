@@ -534,7 +534,10 @@ pub struct GcReport {
 /// in-place base files once the base lives in a segment, but for prepared
 /// files that a live segment's SCIP table names; what a killed writer left
 /// among the staged files, which is not counted; and pin files of segments
-/// that are gone. Runs only under the publish lock held exclusive (`_guard`).
+/// that are gone. A file that was staged is not garbage, whoever may want it:
+/// only a publish that has it, or is told that it is given up, and `nav strip`
+/// remove one ([`crate::scip::publish`]). Runs only under the publish lock held
+/// exclusive (`_guard`).
 ///
 /// A garbage segment is unlinked only after GC takes its pin exclusive (a
 /// pinned one is skipped and counted in [`GcReport::pinned`]): it is
@@ -1071,7 +1074,8 @@ pub fn update_within(
 
 /// [`update_within`], publishing the precise data of `scip` with the new
 /// generation ([`crate::scip::publish`]). Without a request the generation has
-/// none. No error comes of it: what went wrong is in [`Published`].
+/// none, and nothing that is staged is touched. No error comes of it: what
+/// went wrong is in [`Published`].
 pub fn update_with_scip(
     dir: &Path,
     manifest: &Manifest,
@@ -1132,7 +1136,7 @@ pub fn update_with_scip(
         );
     }
     let removed = clean_before_build(dir, &cur, PublishMode::Acquire)?;
-    let mut scip = Run::begin(dir, scip);
+    let mut scip = Run::begin(dir, scip, PublishMode::Acquire);
     test_fault("update_clean_done");
     let fp = crate::manifest_fingerprint(manifest);
     let generation = crate::snapshot::next_generation(dir, Some(&cur))?;
@@ -1712,7 +1716,7 @@ pub fn compact_with_scip(
         .transpose()
         .context("nav: reading the current generation's nav files; nothing was published")?;
     clean_before_build(dir, &cur, PublishMode::Acquire)?;
-    let mut scip = Run::begin(dir, scip);
+    let mut scip = Run::begin(dir, scip, PublishMode::Acquire);
     test_fault("compact_clean_done");
     let generation = crate::snapshot::next_generation(dir, Some(&cur))?;
     let rel = format!("{SEGMENTS_DIR}/base-{generation:08}");
@@ -1758,7 +1762,7 @@ pub fn compact_with_scip(
 }
 
 /// What a build writes beside the index files of a segment.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(crate) struct Sidecars<'a> {
     pub(crate) nav: Option<&'a NavBuild>,
     pub(crate) scip: Option<Request<'a>>,
@@ -1786,7 +1790,7 @@ pub(crate) fn rebuild_into_segment(
     let fp = crate::manifest_fingerprint(manifest);
     let cur = read_record(dir)?.context("no CURRENT to rebuild over")?;
     let removed = clean_before_build(dir, &cur, mode)?;
-    let mut scip = Run::begin(dir, sidecars.scip);
+    let mut scip = Run::begin(dir, sidecars.scip, mode);
     test_fault("rebuild_clean_done");
     let generation = crate::snapshot::next_generation(dir, Some(&cur))?;
     let rel = format!("{SEGMENTS_DIR}/base-{generation:08}");

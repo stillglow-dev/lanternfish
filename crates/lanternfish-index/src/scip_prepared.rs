@@ -530,6 +530,19 @@ pub fn bytes_written_for_test() -> u64 {
     BYTES_WRITTEN.with(std::cell::Cell::get)
 }
 
+#[cfg(feature = "test-seams")]
+thread_local! {
+    static FILES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How often this thread has read and hashed a prepared file's directory
+/// (tests). [`PreparedFile::check`] is the only thing that does, and nothing
+/// reads a file's records before it.
+#[cfg(feature = "test-seams")]
+pub fn files_read_for_test() -> u64 {
+    FILES_READ.with(std::cell::Cell::get)
+}
+
 /// A temporary file, removed unless it was renamed.
 pub(super) struct Temp(Option<PathBuf>);
 
@@ -942,13 +955,20 @@ pub(super) struct Stamp {
 }
 
 impl Stamp {
-    fn of(about: &Metadata) -> Stamp {
+    pub(super) fn of(about: &Metadata) -> Stamp {
         Stamp {
             file: (about.dev(), about.ino()),
             len: about.len(),
             mtime: (about.mtime(), about.mtime_nsec()),
             ctime: (about.ctime(), about.ctime_nsec()),
         }
+    }
+
+    /// Whether `other` is of the same file with the same size and time of its
+    /// last write. Making or removing a link of a file sets `ctime` alone.
+    pub(super) fn is_but_for_links(&self, other: &Stamp) -> bool {
+        let ctime = self.ctime;
+        *self == Stamp { ctime, ..*other }
     }
 }
 
@@ -1107,6 +1127,8 @@ impl PreparedFile {
     /// and whole directory are read and checked, and that they are what the
     /// name says; its records and places are when they are read.
     pub(super) fn check(file: Sized, name: &[u8; 32]) -> Result<PreparedFile, OpenError> {
+        #[cfg(feature = "test-seams")]
+        FILES_READ.with(|n| n.set(n.get() + 1));
         let mut head = [0; HEADER_LEN];
         file.read(&mut head, 0)?;
         let header = Header::decode(&head, file.len).map_err(OpenError::Invalid)?;

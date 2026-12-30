@@ -21,7 +21,7 @@ use lanternfish_index::scip::table::{
 use lanternfish_index::scip::{
     Label, Limits, MAX_PLACES, Outcome, Prepared, Preparer, View, lookup,
 };
-use lanternfish_index::snapshot::{CURRENT_FILE, SEGMENTS_DIR, read_record};
+use lanternfish_index::snapshot::{CURRENT_FILE, SEGMENTS_DIR, SnapshotRecord, read_record};
 use lanternfish_index::update::{TEST_COUNT_FAULTS_ENV, TEST_CRASH_AT_ENV, TEST_ENOSPC_AT_ENV};
 use lanternfish_index::{SpikeEngine, nav};
 
@@ -132,7 +132,7 @@ fn row(tree: &Tree, repo: &str, commit: &str, files: &[(&Written, Linked)]) -> R
 }
 
 fn on(segment: &Segment) -> Table {
-    match Table::open(segment) {
+    match Table::open_for_test(segment) {
         Opened::On(t) => t,
         Opened::Off(why) => panic!("{}", why.for_log().text()),
     }
@@ -141,7 +141,7 @@ fn on(segment: &Segment) -> Table {
 /// Why nothing of `segment` is served. What it shows to one who does not ask
 /// for the operator's log is nothing.
 fn off(segment: &Segment) -> LogRecord {
-    let opened = Table::open(segment);
+    let opened = Table::open_for_test(segment);
     assert!(matches!(opened, Opened::Off(_)), "a row is served");
     assert_eq!(format!("{opened:?}"), "Off(OperatorOnly(..))");
     match opened {
@@ -210,7 +210,7 @@ fn a_table_with_one_bad_file_serves_no_row() {
     };
     // The reason names the file, for the operator only.
     let refused = |s: &Segments, repo: &str, commit: &str, what: &str| {
-        let why = match Table::open(&s.overlay()) {
+        let why = match Table::open_for_test(&s.overlay()) {
             Opened::Off(why) => why.for_log(),
             Opened::On(table) => {
                 let (found, event) = table.commit(View::new(repo, commit, &tree.listing));
@@ -986,7 +986,7 @@ fn table_bytes_do_not_depend_on_order_or_hidden_names() {
 fn off_as(s: &Segments, b: &[u8]) -> (LogRecord, usize) {
     fs::write(s.base.join(TABLE_FILE), b).unwrap();
     let segment = s.base();
-    let (opened, heap) = peak(|| Table::open(&segment));
+    let (opened, heap) = peak(|| Table::open_for_test(&segment));
     match opened {
         Opened::Off(why) => (why.for_log(), heap),
         Opened::On(_) => panic!("a hostile table serves"),
@@ -1217,7 +1217,7 @@ fn a_sparse_table_of_any_size_is_off_in_little_memory() {
     ] {
         sparse(&s, &good, rows, files);
         let segment = s.base();
-        let (opened, heap) = peak(|| Table::open(&segment));
+        let (opened, heap) = peak(|| Table::open_for_test(&segment));
         let Opened::Off(got) = opened else {
             panic!("a hole serves")
         };
@@ -1254,7 +1254,7 @@ fn a_large_table_is_opened_and_read_in_little_memory() {
         .collect();
     assert!(table::write(&s.base(), &rows).unwrap().is_none());
     let segment = s.base();
-    let (opened, heap) = peak(|| Table::open(&segment));
+    let (opened, heap) = peak(|| Table::open_for_test(&segment));
     let Opened::On(table) = opened else {
         panic!("off")
     };
@@ -1339,7 +1339,7 @@ fn a_table_of_another_scheme_is_off_and_no_error() {
     put(&mut b, AT_SCHEME, &[3; 32]);
     is_table(&off_as(&s, &summed(&b)).0, "scheme");
     // `Opened` has no error for a caller to pass on.
-    let _: fn(&Segment) -> Opened = Table::open;
+    let _: fn(&Path, &SnapshotRecord) -> Opened = Table::serving;
 }
 
 #[test]

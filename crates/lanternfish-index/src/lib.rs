@@ -360,7 +360,8 @@ impl SpikeEngine {
     /// is never deleted or rebuilt over.
     ///
     /// `scip` is the precise data to publish with it, as in
-    /// [`update::update_with_scip`].
+    /// [`update::update_with_scip`]. Nothing of it waits for another that has
+    /// the staging directory, as the caller holds the publish lock.
     pub fn index_with_scip(
         &mut self,
         manifest: &Manifest,
@@ -403,7 +404,7 @@ impl SpikeEngine {
         nav::remove_files(index_dir)?;
         scip::table::remove_files(index_dir)?;
         scip::publish::clean_staging(index_dir);
-        let mut scip = Run::begin(index_dir, scip);
+        let mut scip = Run::begin(index_dir, scip, locks::PublishMode::CallerHeld);
         update::test_fault("index_inplace_start");
         let mut stats = build_any(&self.scheme, &self.rules, manifest, index_dir, &self.opts)?;
         if let Some(nb) = &self.nav {

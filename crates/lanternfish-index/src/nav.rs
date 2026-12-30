@@ -767,8 +767,9 @@ pub struct StripReport {
 /// either ([`table::files_in`]) are treated the same way, but for prepared
 /// files in the index directory that a live segment's table names: they stay.
 /// Of the staged files ([`crate::scip::publish::STAGING_DIR`]) go what a killed
-/// writer left and those that a live segment's table names, which has its own
-/// link; the others wait for a publish.
+/// writer left and those that a live segment's table names and has whole. That
+/// loses nothing: the segment has its own link of the same file, and a publish
+/// that asks for it takes it from there. The others wait for a publish.
 /// Holds the writer lock, so no update or compaction is in flight, and
 /// skips segments a reader pins.
 pub fn strip(dir: &Path) -> Result<StripReport> {
