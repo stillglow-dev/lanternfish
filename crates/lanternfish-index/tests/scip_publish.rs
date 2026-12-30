@@ -1281,8 +1281,10 @@ fn a_leftover_of_an_ended_process_goes_at_a_sweep() {
     for name in &theirs {
         fs::write(staging.join(name), b"theirs").unwrap();
     }
-    symlink(staging.join("notes"), inside_of(&staging, &hex)).unwrap();
-    let theirs = sorted([&theirs[..], &[format!("{hex}.lfprep")]].concat());
+    // Of other hex: where letter case does not count, the same is one name.
+    let linked = "cd".repeat(32);
+    symlink(staging.join("notes"), inside_of(&staging, &linked)).unwrap();
+    let theirs = sorted([&theirs[..], &[format!("{linked}.lfprep")]].concat());
 
     let publisher = start(&fx.dir);
     let second = fx.stage(&publisher, 2);
@@ -1290,6 +1292,55 @@ fn a_leftover_of_an_ended_process_goes_at_a_sweep() {
     whole(fx.index_with(3, Some(request.sweep_leftovers())).1);
     assert_eq!(fx.staging(), Some(theirs));
     assert_eq!(fx.labels(), [false, false, true]);
+}
+
+/// Whole staged files whose names were changed to uppercase, and nothing at
+/// the lowercase names. Where letter case does not count they answer to those,
+/// and are still not ours. Every way to remove a staged file is tried.
+#[test]
+fn a_name_of_another_letter_case_is_not_ours() {
+    let fx = Fx::new();
+    let old = start(&fx.dir);
+    let staged = fx.staged(&old, &[0, 1]);
+    whole(fx.index(1, &old, &staged[..1]));
+    fx.staged(&old, &[0]);
+    let staging = fx.dir.join(STAGING_DIR);
+    let upper = |name: &str| {
+        let hex = name.strip_suffix(".lfprep").unwrap();
+        format!("{}.lfprep", hex.to_uppercase())
+    };
+    let mut theirs = Vec::new();
+    for had in &staged {
+        let to = upper(&had.name);
+        assert_ne!(to, had.name);
+        fs::rename(staging.join(&had.name), staging.join(&to)).unwrap();
+        theirs.push(to);
+    }
+    // One of mixed case, and one that looks like what a killed writer left.
+    for name in [
+        format!("{}.lfprep", "aB".repeat(32)),
+        ".lanternfish-tmp-lfprep-FEDCBA9876543210".to_string(),
+    ] {
+        fs::write(staging.join(&name), b"theirs").unwrap();
+        theirs.push(name);
+    }
+    let theirs = Some(sorted(theirs));
+    assert_eq!(fx.staging(), theirs);
+
+    // The live table names the first by its lowercase name.
+    nav::strip(&fx.dir).unwrap();
+    assert_eq!(fx.staging(), theirs, "strip");
+    let publisher = start(&fx.dir);
+    let request = ask(&publisher, &staged[..1]).sweep_leftovers();
+    whole(fx.update_with(2, Some(request)).1);
+    assert_eq!(fx.staging(), theirs, "sweep");
+    let request = ask(&publisher, &staged[..1]).give_up(&staged[1].expected);
+    whole(fx.update_with(3, Some(request)).1);
+    assert_eq!(fx.staging(), theirs, "given up");
+    // A new base: where the first answers to its name, it is linked from here.
+    whole(fx.compact(3, &publisher, &staged[..1]));
+    assert_eq!(fx.staging(), theirs, "linked");
+    assert_eq!(fx.labels(), [true, false, false]);
 }
 
 /// Another has the staging directory at the sweep: the next publish removes
