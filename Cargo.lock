@@ -965,6 +965,7 @@ dependencies = [
  "hyper-util",
  "lanternfish-client",
  "lanternfish-core",
+ "lanternfish-daemon",
  "lanternfish-deps",
  "lanternfish-index",
  "lanternfish-nav",

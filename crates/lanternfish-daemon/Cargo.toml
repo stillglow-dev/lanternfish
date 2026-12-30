@@ -36,7 +36,16 @@ hyper-util = { workspace = true }
 tokio-rustls = { workspace = true }
 libc = { workspace = true }
 
+[features]
+# What the tests look at of the `[scip]` worker (`src/scip.rs`). Off by default:
+# compiled out of any build without test targets. Enabled through the
+# dev-dependency below, as in lanternfish-index.
+test-seams = []
+
 [dev-dependencies]
+# Itself, with the seams: dev-dependency features apply only to builds with
+# test targets.
+lanternfish-daemon = { path = ".", features = ["test-seams"] }
 # The index's test-only fault seams, for the binaries the tests spawn
 # (`pipeline_bin.rs` pauses an update); only in builds with test targets.
 lanternfish-index = { workspace = true, features = ["test-seams"] }

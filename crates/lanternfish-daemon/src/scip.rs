@@ -351,7 +351,7 @@ impl<'p> Hand<'p> {
     }
 
     /// How many commits may have a row, as far as is known (tests).
-    #[doc(hidden)]
+    #[cfg(feature = "test-seams")]
     pub fn known_for_test(&self) -> usize {
         lock(&self.st).known.len()
     }
@@ -646,8 +646,8 @@ impl<'h, 'p> Worker<'h, 'p> {
         }
     }
 
-    /// The preparer, for its test seams.
-    #[doc(hidden)]
+    /// The preparer, for its test seams (tests).
+    #[cfg(feature = "test-seams")]
     pub fn preparer_for_test(&mut self) -> &mut StorePreparer<'p> {
         &mut self.preparer
     }
