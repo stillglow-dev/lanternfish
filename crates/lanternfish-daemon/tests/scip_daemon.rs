@@ -10,6 +10,7 @@ mod log_sink;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -211,7 +212,9 @@ impl Fx {
     }
 
     fn worker<'h, 'p>(&self, hand: &'h Hand<'p>) -> Worker<'h, 'p> {
-        let settings = Settings::from_config(&self.cfg, 0).unwrap().unwrap();
+        let settings = Settings::from_config(&self.cfg, &self.ix.cfg)
+            .unwrap()
+            .unwrap();
         Worker::new(settings, hand)
     }
 
@@ -329,7 +332,10 @@ fn the_section_is_checked_at_the_start() {
         checked.map_err(|e| format!("{e:#}"))
     };
     let on = |body: &str| check(&format!("{nav}[scip]\n{body}"));
-    let is_on = |c: &Config| Settings::from_config(c, 0).unwrap().is_some();
+    let is_on = |c: &Config| {
+        let icfg = IndexerConfig::from_config(c);
+        Settings::from_config(c, &icfg).unwrap().is_some()
+    };
     assert!(!is_on(&check(nav).unwrap()));
     assert!(!is_on(&on("").unwrap()));
     assert!(is_on(&on("store = \"/srv/scip\"").unwrap()));
@@ -788,6 +794,67 @@ fn updates_for_precise_data_alone_are_apart() {
     assert!(fx.pass(&mut worker, &hand, now + PUBLISH_EVERY));
     assert!(!fx.has_row(A, &first, &[]));
     assert!(fx.has_row("plain/b", &second, &[]));
+}
+
+/// The bytes below `dir`. A file of several names counts once.
+fn used(dir: &Path) -> u64 {
+    fn walk(dir: &Path, sizes: &mut BTreeMap<u64, u64>) {
+        // What a pass or an update removes meanwhile takes no room.
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() => walk(&e.path(), sizes),
+                Ok(m) => drop(sizes.insert(m.ino(), m.len())),
+                Err(_) => {}
+            }
+        }
+    }
+    let mut sizes = BTreeMap::new();
+    walk(dir, &mut sizes);
+    sizes.values().sum()
+}
+
+/// A disk on which only the index takes room. It has room for one build above
+/// the floor, and the indexes to prepare are more than that.
+#[test]
+fn staging_leaves_room_for_an_ordinary_update() {
+    const FLOOR: u64 = 1 << 30;
+    const COMMITS: usize = 120;
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, _) = remote(root, "a", &[]);
+    let (b, mut theirs) = remote(root, "b", &[]);
+    for n in 0..COMMITS {
+        let commit = a.commit(None, &[FILES, (&format!("{n}.txt"), "")]);
+        a.set_ref(&format!("refs/heads/{n}"), &commit);
+        file_index(&root.join("store"), A, &commit, "tool");
+    }
+    let refs = format!("{}refs = [\"refs/heads/**\"]\n", scip(root));
+    let mut fx = Fx::new(root, &[("a", &a), ("b", &b)], &refs);
+    fx.sync();
+    let dir = fx.cfg.index_dir();
+    let publisher = start(&dir);
+    let hand = Hand::new(&publisher);
+    fx.update(&hand);
+
+    let base = used(&dir);
+    let size = FLOOR + base + base * 12 / 10;
+    let free = move |dir: &Path| Some(size.saturating_sub(used(dir)));
+    fx.ix.cfg.disk_floor_bytes = FLOOR;
+    fx.ix = Indexer::with_free_space(fx.ix.cfg.clone(), Box::new(free));
+    let mut worker = fx.worker(&hand);
+    worker.preparer_for_test().set_free_for_test(free);
+    let (_, told) = events(|| fx.pass(&mut worker, &hand, Instant::now()));
+    let is_left = |e: &serde_json::Value| e["reason"] == "disk_floor";
+    let is_stopped = told.iter().any(is_left);
+    for n in 0..3 {
+        theirs = b.commit(Some(&theirs), &[FILES, ("n.txt", &format!("{n}"))]);
+        b.set_ref("refs/heads/main", &theirs);
+        fx.sync();
+        let made = fx.update(&hand);
+        assert!(matches!(made, RunOutcome::Published { .. }), "{made:?}");
+    }
+    assert!(is_stopped);
 }
 
 /// The first daemon ends after it has staged a file and before it is published.

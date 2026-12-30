@@ -686,6 +686,11 @@ impl<'p> StorePreparer<'p> {
         }
     }
 
+    /// From the next pass on, keep `floor` bytes free.
+    pub fn set_floor(&mut self, floor: u64) {
+        self.floor = floor;
+    }
+
     /// Where `failing` gives an error for a commit id, that is what a look at
     /// the commit comes to (tests).
     #[cfg(feature = "test-seams")]

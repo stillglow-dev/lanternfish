@@ -74,7 +74,7 @@ use roaring::RoaringBitmap;
 use serde_json::Value;
 
 use crate::config::{Config, LogLevel};
-use crate::indexer::Wake;
+use crate::indexer::{IndexerConfig, Wake, build_room};
 use crate::log;
 
 /// The time from the start of one pass to the next **[T]**.
@@ -110,11 +110,13 @@ pub struct Settings {
     pub index_dir: PathBuf,
     /// The bytes that stay free on the index volume.
     pub floor: u64,
+    /// The room for one build above that, as a multiple of the base's size.
+    pub headroom: f64,
 }
 
 impl Settings {
     /// None when SCIP is off.
-    pub fn from_config(cfg: &Config, floor: u64) -> Result<Option<Settings>> {
+    pub fn from_config(cfg: &Config, icfg: &IndexerConfig) -> Result<Option<Settings>> {
         let Some(scip) = &cfg.scip else {
             return Ok(None);
         };
@@ -123,7 +125,8 @@ impl Settings {
             store,
             refs,
             index_dir: cfg.index_dir(),
-            floor,
+            floor: icfg.disk_floor_bytes,
+            headroom: icfg.compact.headroom,
         }))
     }
 }
@@ -500,14 +503,25 @@ impl Served for Files<'_> {
 /// Why there is nothing to publish of a pass.
 type Skipped = String;
 
+/// What a pass has to know of the served generation.
+#[derive(Clone)]
+struct Looked {
+    /// The generation it is of.
+    of: SnapshotRecord,
+    eligible: Vec<Eligible>,
+    /// The room for one build ([`build_room`]). It is that of the base, which
+    /// does not change, so it is read once for a generation.
+    room: u64,
+}
+
 /// What the index store has for the served commits, looked through again and
 /// again. One for a [`Hand`].
 pub struct Worker<'h, 'p> {
     settings: Settings,
     hand: &'h Hand<'p>,
     preparer: StorePreparer<'p>,
-    /// The eligible commits, and the generation they are of.
-    last: Option<(SnapshotRecord, Vec<Eligible>)>,
+    /// What the last generation that was looked at came to.
+    last: Option<Looked>,
     identities: Identities,
     /// The request that was handed over, and the commits it is of.
     asked: Option<(RequestId, Vec<Eligible>)>,
@@ -576,8 +590,12 @@ impl<'h, 'p> Worker<'h, 'p> {
     }
 
     fn pass(&mut self, now: Instant) -> Result<bool, Skipped> {
-        let (files, eligible) = self.eligible()?;
+        let (files, Looked { eligible, room, .. }) = self.look()?;
         self.hand.know(&eligible, &self.settings.refs);
+        // Staging must leave the index role what it needs: at the plain floor the
+        // next update would go below it, and every one after that be refused.
+        self.preparer
+            .set_floor(self.settings.floor.saturating_add(room));
         let mut files = Files {
             dir: &self.settings.index_dir,
             open: files,
@@ -615,21 +633,25 @@ impl<'h, 'p> Worker<'h, 'p> {
     }
 
     /// The eligible commits, and the generation if it had to be opened for them.
-    fn eligible(&mut self) -> Result<(Option<Generation>, Vec<Eligible>), Skipped> {
+    fn look(&mut self) -> Result<(Option<Generation>, Looked), Skipped> {
         let failed = |e: anyhow::Error| format!("the eligible refs are not known: {e:#}");
         let rec = read_record(&self.settings.index_dir).map_err(failed)?;
         let rec = rec.ok_or("there is no generation yet")?;
-        if let Some((of, eligible)) = &self.last
-            && *of == rec
-        {
-            return Ok((None, eligible.clone()));
+        if let Some(last) = self.last.as_ref().filter(|last| last.of == rec) {
+            return Ok((None, last.clone()));
         }
-        let g = open(&self.settings.index_dir).map_err(failed)?;
-        let refs = &self.settings.refs;
-        let found = eligible(&g, refs, &mut self.identities, &self.hand.stop).map_err(failed)?;
-        // Another may have replaced it: then it is of that one.
-        self.last = g.record().map(|rec| (rec.clone(), found.clone()));
-        Ok((Some(g), found))
+        let Settings {
+            index_dir, refs, ..
+        } = &self.settings;
+        let g = open(index_dir).map_err(failed)?;
+        let eligible = eligible(&g, refs, &mut self.identities, &self.hand.stop).map_err(failed)?;
+        // Another may have replaced `rec`: then all is of that one. It is pinned,
+        // so its base is there in full.
+        let of = g.record().unwrap_or(&rec).clone();
+        let room = build_room(index_dir, &of, self.settings.headroom);
+        let looked = Looked { of, eligible, room };
+        self.last = Some(looked.clone());
+        Ok((Some(g), looked))
     }
 
     /// Take what became of the request that was handed over, at `now` or, without

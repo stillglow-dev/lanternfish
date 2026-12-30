@@ -801,6 +801,17 @@ fn base_bytes(dir: &Path, rec: &SnapshotRecord) -> u64 {
     }
 }
 
+/// The room that a build of the generation `rec` is reckoned to need: what a
+/// compaction and a rebuild must have above the disk floor before they run
+/// ([`CompactPolicy::headroom`] times the base). A base without a byte is one
+/// that could not be read, and no room is enough for it.
+pub(crate) fn build_room(dir: &Path, rec: &SnapshotRecord, headroom: f64) -> u64 {
+    match base_bytes(dir, rec) {
+        0 => u64::MAX,
+        base => (base as f64 * headroom) as u64,
+    }
+}
+
 /// Free bytes on the filesystem holding `p` (`statvfs`).
 /// Test-only (`lanternfish-index`'s `test-seams` builds, which warn at
 /// start): the free bytes [`free_bytes`] reports, instead of `df`. Lets a

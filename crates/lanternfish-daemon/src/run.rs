@@ -1676,7 +1676,7 @@ fn index_loop_with(
     let run = |scip: Option<&scip::Hand<'_>>| {
         index_runs(cfg, icfg.clone(), wake, serving, state, startup, deps, scip)
     };
-    let Some(settings) = scip::Settings::from_config(cfg, icfg.disk_floor_bytes)? else {
+    let Some(settings) = scip::Settings::from_config(cfg, &icfg)? else {
         return run(None);
     };
     let (publisher, event) = Publisher::start(&settings.index_dir);
