@@ -892,6 +892,50 @@ fn a_restart_with_nothing_to_resume_finishes_nothing() {
     );
 }
 
+/// A restore while the machine's clock is behind the backup's sweeps: the
+/// backup's unfinished pass is not resumed. Its repositories are pending
+/// (the reset forgot their permissions), so counting them as settled would
+/// leave all but the `BBC_TARGETED_MAX` a round reads on their own hidden
+/// from everyone; they are read anew, and everything is readable when the
+/// first pass after the restore finishes.
+#[test]
+fn a_restore_does_not_resume_the_backups_pass_with_the_clock_behind() {
+    let _log = log_sink::shared();
+    let mut f = Fx::new(Stand::new(40, 0));
+    f.setup();
+    f.round(Some(4.0)); // the pass begins; acme's bulk sweep is stopped
+    let t = f.round(Some(36.0));
+    let settled = per_repo_reads(&t, &f.stand).len();
+    assert!(settled > lanternfish_daemon::bbc::BBC_TARGETED_MAX);
+    let ahead = Duration::from_secs(3600).as_millis() as i64;
+    let sweeps = rusqlite::Connection::open(&f.store_path)
+        .unwrap()
+        .execute(
+            "UPDATE sweep SET started_at = started_at + ?1,
+                              finished_at = finished_at + ?1",
+            [ahead],
+        )
+        .unwrap();
+    lanternfish_scm::store::mark_restore_pending(
+        &f.store_path,
+        UnixMillis(UnixMillis::now().0 + ahead),
+    )
+    .unwrap();
+    f.store = Store::open(&f.store_path).unwrap();
+    assert!(f.store.reset_on_open().is_some());
+    assert_eq!(f.readable(), names(&[]));
+
+    f.restart("");
+    f.list();
+    f.round(None); // room for a whole pass
+    let mut all: Vec<String> = f.stand.ws[0].iter().map(|r| r.name.clone()).collect();
+    all.sort();
+    assert_eq!(f.readable(), all, "every repository was read anew");
+    assert_eq!(sweep_rows(&f).len(), sweeps + 1, "a new pass");
+    let kept = f.last_sweep().expect("the new pass finished");
+    assert!(kept <= UnixMillis::now(), "its start, not the backup's");
+}
+
 /// Item 15: a grant revoked after its repo's commit in pass k is served,
 /// dated, until pass k+1 reaches that repo, and gone once it does.
 #[test]

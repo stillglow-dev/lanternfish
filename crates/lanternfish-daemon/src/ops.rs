@@ -178,6 +178,11 @@ pub trait OpsSource: Send + Sync {
     fn clock_mark_lag_s(&self) -> Option<u64> {
         None
     }
+    /// Seconds this process has failed to raise the clock high-water mark;
+    /// `None` while it can. The mark stays where it was, or is never set.
+    fn clock_mark_failing_s(&self) -> Option<u64> {
+        None
+    }
     /// Reachability walks on each Gerrit sync host in this process.
     fn gerrit_reach_walks(&self) -> Vec<(String, u64)> {
         Vec::new()
@@ -563,6 +568,7 @@ async fn readyz(State(st): State<OpsState>, h: HeaderMap) -> Response {
             "restore": if restored { Some("restored") } else { None },
             "clock_behind_mark_s": st.src.clock_behind_mark_s(),
             "clock_mark_lag_s": st.src.clock_mark_lag_s(),
+            "clock_mark_failing_s": st.src.clock_mark_failing_s(),
             "freshness_read_ok": freshness_read_ok,
             "hosts": hosts,
             "structure_holds": st.src.structure_hold_counts(),
@@ -685,6 +691,12 @@ pub fn metrics_text(src: &dyn OpsSource) -> String {
             l,
         );
     }
+    gauge(
+        "lf_clock_mark_failing_seconds",
+        "gauge",
+        "Seconds this process has failed to raise the store's clock high-water mark (0: it can): a clock stepped back meanwhile may not be detected.",
+        src.clock_mark_failing_s().unwrap_or(0),
+    );
     if let Some(b) = src.clock_behind_mark_s() {
         gauge(
             "lf_clock_behind_mark_seconds",
@@ -1337,6 +1349,11 @@ mod healthcheck_tests {
                 .first()
                 .and_then(|f| f.host.strip_prefix("lag:")?.parse().ok())
         }
+        fn clock_mark_failing_s(&self) -> Option<u64> {
+            self.0
+                .first()
+                .and_then(|f| f.host.strip_prefix("failing:")?.parse().ok())
+        }
     }
 
     #[test]
@@ -1477,6 +1494,30 @@ mod healthcheck_tests {
             "{m}"
         );
         assert!(!metrics_text(&Src(vec![])).contains("lf_clock_mark_lag"));
+    }
+
+    /// A clock mark that cannot be raised is a metric and a `/readyz`
+    /// detail, and leaves `ready` as it is.
+    #[tokio::test]
+    async fn a_failing_clock_mark_is_reported_and_stays_ready() {
+        for (src, secs, detail) in [
+            (vec![fresh("failing:90", None)], 90, json!(90)),
+            (vec![], 0, serde_json::Value::Null),
+        ] {
+            let m = metrics_text(&Src(src.clone()));
+            let line = format!("lf_clock_mark_failing_seconds {secs}");
+            assert!(m.lines().any(|l| l == line), "{m}");
+            let st = OpsState {
+                src: Arc::new(Src(src)),
+                token: None,
+            };
+            let r = readyz(State(st), HeaderMap::new()).await;
+            assert_eq!(r.status(), StatusCode::OK);
+            let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(v["perms"]["clock_mark_failing_s"], detail);
+            assert_eq!(v["ready"], true);
+        }
     }
 
     /// Review L-ii: one repo whose evidence aged out is warned about on its
