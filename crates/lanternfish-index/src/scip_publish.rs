@@ -318,12 +318,23 @@ impl Publisher {
 
     /// Whether files can be linked, tried now if it is not known; and what the
     /// operator is told of that.
+    ///
+    /// The wait is for the staging directory: another process, or a thread of
+    /// this one, stages or cleans up there. `links` is not locked meanwhile: a
+    /// publish asks for it too, under the locks that writers and readers need,
+    /// and has a shorter wait of its own.
     fn probed(&self, wait: Duration) -> (Links, Option<OperatorOnly>) {
+        let known = *lock(&self.links);
+        if known != Links::Unknown {
+            return (known, None);
+        }
+        let tried = probe(&self.dir, self.link, wait);
         let mut links = lock(&self.links);
         if *links != Links::Unknown {
+            // Another found it out meanwhile, and told of it.
             return (*links, None);
         }
-        let event = match probe(&self.dir, self.link, wait) {
+        let event = match tried {
             Ok(true) => {
                 *links = Links::On;
                 None
@@ -1414,5 +1425,38 @@ mod tests {
         assert!(make().is_none());
         drop(staging);
         assert!(make().is_some());
+    }
+
+    /// The probe is held in its link, with the staging directory. Whoever
+    /// publishes meanwhile sees that nothing is known yet, at once.
+    #[test]
+    fn a_probe_does_not_hold_the_links() {
+        static IN_LINK: Mutex<bool> = Mutex::new(false);
+        static GO_ON: Mutex<()> = Mutex::new(());
+        fn held(from: &Path, to: &Path) -> io::Result<()> {
+            *lock(&IN_LINK) = true;
+            drop(lock(&GO_ON));
+            fs::hard_link(from, to)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let staging = Staging::make(dir.path(), Duration::ZERO).unwrap().unwrap();
+        let (publisher, event) = Publisher::start_with(dir.path(), held, Duration::ZERO);
+        assert!(event.is_some());
+        drop(staging);
+        std::thread::scope(|scope| {
+            let go_on = lock(&GO_ON);
+            let probe = scope.spawn(|| publisher.probed(PUBLISH_WAIT).0);
+            while !*lock(&IN_LINK) && !probe.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let is_free = publisher.links.try_lock().is_ok();
+            let other = is_free.then(|| publisher.probed(Duration::ZERO));
+            drop(go_on);
+            assert!(probe.join().unwrap() == Links::On);
+            let (links, event) = other.expect("the links are held");
+            assert!(links == Links::Unknown && event.is_some());
+        });
+        let (links, event) = publisher.probed(Duration::ZERO);
+        assert!(links == Links::On && event.is_none());
     }
 }
