@@ -857,6 +857,35 @@ fn staging_leaves_room_for_an_ordinary_update() {
     assert!(is_stopped);
 }
 
+/// A push after each pass, and nothing in the store for any.
+#[test]
+fn passes_that_publish_nothing_remember_the_last_commits_only() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, main) = remote(root, "a", &[]);
+    let (b, mut theirs) = remote(root, "b", &[]);
+    file_index(&root.join("store"), A, &main, "tool");
+    let mut fx = Fx::new(root, &[("a", &a), ("b", &b)], &scip(root));
+    fx.sync();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    let mut worker = fx.worker(&hand);
+    let mut now = Instant::now();
+    fx.update(&hand);
+    assert!(fx.pass(&mut worker, &hand, now));
+    for n in 0..3 {
+        theirs = b.commit(Some(&theirs), &[FILES, ("n.txt", &format!("{n}"))]);
+        b.set_ref("refs/heads/main", &theirs);
+        fx.sync();
+        fx.update(&hand);
+        now += PASS_EVERY;
+        assert!(!fx.pass(&mut worker, &hand, now));
+        assert_eq!(hand.known_for_test(), 2);
+    }
+    assert!(fx.has_row(A, &main, &[]));
+}
+
 impl Fx {
     /// From here on the index role finds less free than its floor.
     fn below_the_floor(&mut self) {

@@ -321,6 +321,12 @@ impl<'p> Hand<'p> {
             .retain(|e| seen.insert((e.repo.clone(), e.commit.clone(), e.listing)));
     }
 
+    /// How many commits may have a row, as far as is known (tests).
+    #[doc(hidden)]
+    pub fn known_for_test(&self) -> usize {
+        lock(&self.st).known.len()
+    }
+
     /// Only these have a row.
     fn know_only(&self, eligible: &[Eligible]) {
         lock(&self.st).known = eligible.to_vec();
@@ -626,7 +632,10 @@ impl<'h, 'p> Worker<'h, 'p> {
         let request = pass.request.ok_or("the serving table cannot be read")?;
         match request.wants() {
             Wants::Nothing => {
-                // Whatever was lost is there again.
+                // Whatever was lost is there again. And each row that serves is of
+                // a commit of this pass: those of passes before are done with, or
+                // they would add up for as long as nothing is published.
+                self.hand.know_only(&eligible);
                 (self.failures, self.repair_at) = (0, None);
                 return Ok(false);
             }
