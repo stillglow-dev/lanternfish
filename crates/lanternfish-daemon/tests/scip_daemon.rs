@@ -388,6 +388,7 @@ fn content(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 /// What [`scip_off_changes_no_file`] compares with.
 #[test]
 fn an_empty_directory_and_a_path_with_lock_are_seen() {
+    let _log = log_sink::shared();
     let t = tempfile::tempdir().unwrap();
     let dir = t.path().join("blocks");
     std::fs::create_dir_all(dir.join(STAGING_DIR)).unwrap();
@@ -929,9 +930,9 @@ fn used(dir: &Path) -> u64 {
 /// the floor, and the indexes to prepare are more than that.
 #[test]
 fn staging_leaves_room_for_an_ordinary_update() {
+    let _log = log_sink::alone();
     const FLOOR: u64 = 1 << 30;
     const COMMITS: usize = 120;
-    let _log = log_sink::shared();
     let t = tempfile::tempdir().unwrap();
     let root = t.path();
     let (a, _) = remote(root, "a", &[]);
@@ -1010,7 +1011,7 @@ impl Fx {
 /// One that would add a row is refused.
 #[test]
 fn a_removal_is_published_below_the_disk_floor() {
-    let _log = log_sink::shared();
+    let _log = log_sink::alone();
     let t = tempfile::tempdir().unwrap();
     let root = t.path();
     let (a, first) = remote(root, "a", &[]);
